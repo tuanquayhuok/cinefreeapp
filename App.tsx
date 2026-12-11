@@ -35,7 +35,111 @@ import {
 } from 'react-native-svg';
 import { MUA_DO_POSTER_IMAGE } from './components/muadoPoster';
 
-export default function CinemaApp() {
+class CineFreeErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; errorMsg: string; errorStack: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, errorMsg: '', errorStack: '' };
+  }
+  static getDerivedStateFromError(error: any) {
+    return {
+      hasError: true,
+      errorMsg: error?.message ? String(error.message) : String(error || 'Lỗi không xác định'),
+      errorStack: error?.stack ? String(error.stack).slice(0, 1200) : '',
+    };
+  }
+  componentDidCatch(error: any, info: any) {
+    console.error('[CineFreeErrorBoundary]', error, info?.componentStack);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <SafeAreaView style={{ flex: 1, backgroundColor: '#070709', justifyContent: 'center', padding: 20 }}>
+          <View style={{ backgroundColor: '#14141B', borderRadius: 20, padding: 20, borderWidth: 1.5, borderColor: '#EF4444' }}>
+            <Text style={{ fontSize: 18, fontWeight: '900', color: '#EF4444', marginBottom: 6 }}>
+              CINEFREE DEBUG • PHÁT HIỆN LỖI
+            </Text>
+            <Text style={{ fontSize: 13, fontWeight: '700', color: '#FFFFFF', marginBottom: 10 }}>
+              {this.state.errorMsg}
+            </Text>
+            {this.state.errorStack ? (
+              <ScrollView style={{ maxHeight: 220, backgroundColor: '#09090D', borderRadius: 10, padding: 10, marginBottom: 14 }}>
+                <Text style={{ fontSize: 11, color: '#9CA3AF', fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace' }}>
+                  {this.state.errorStack}
+                </Text>
+              </ScrollView>
+            ) : null}
+            <TouchableOpacity
+              onPress={() => this.setState({ hasError: false, errorMsg: '', errorStack: '' })}
+              style={{ backgroundColor: '#E50914', paddingVertical: 12, borderRadius: 12, alignItems: 'center' }}
+            >
+              <Text style={{ fontSize: 14, fontWeight: '900', color: '#FFFFFF' }}>Thử Khởi Động Lại App</Text>
+            </TouchableOpacity>
+          </View>
+        </SafeAreaView>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function CinemaApp() {
+  const [debugErrorPopup, setDebugErrorPopup] = useState<{
+    title: string;
+    source: string;
+    message: string;
+    details?: string;
+    time: string;
+  } | null>(null);
+
+  const reportDebugError = useCallback((source: string, err: any, details?: string) => {
+    const msg = typeof err === 'string' ? err : (err?.message || err?.description || JSON.stringify(err || 'Lỗi không xác định'));
+    const stack = err?.stack ? String(err.stack).slice(0, 800) : '';
+    const fullDetails = [details, stack].filter(Boolean).join('\n\n');
+    const nowStr = new Date().toLocaleTimeString('vi-VN');
+    console.warn(`[CineFree Debug][${source}]`, msg, fullDetails);
+    setDebugErrorPopup({
+      title: `Lỗi: ${source}`,
+      source,
+      message: String(msg),
+      details: fullDetails || undefined,
+      time: nowStr,
+    });
+  }, []);
+
+  // Bắt toàn bộ lỗi JS & Promise chưa xử lý trên điện thoại thật & Web
+  useEffect(() => {
+    const g: any = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : null);
+    const eu = g?.ErrorUtils;
+    let prevHandler: any = null;
+    if (eu && typeof eu.getGlobalHandler === 'function' && typeof eu.setGlobalHandler === 'function') {
+      prevHandler = eu.getGlobalHandler();
+      eu.setGlobalHandler((error: any, isFatal?: boolean) => {
+        reportDebugError(isFatal ? 'Lỗi Hệ Thống (Fatal)' : 'Lỗi JS Runtime', error);
+      });
+    }
+    const onWebErr = (e: any) => {
+      if (e?.message) reportDebugError('Web Runtime Error', e.error || e.message);
+    };
+    const onWebRej = (e: any) => {
+      if (e?.reason) reportDebugError('Unhandled Promise', e.reason);
+    };
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      window.addEventListener('error', onWebErr);
+      window.addEventListener('unhandledrejection', onWebRej);
+    }
+    return () => {
+      if (eu && prevHandler && typeof eu.setGlobalHandler === 'function') {
+        eu.setGlobalHandler(prevHandler);
+      }
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        window.removeEventListener('error', onWebErr);
+        window.removeEventListener('unhandledrejection', onWebRej);
+      }
+    };
+  }, [reportDebugError]);
   // ── AUTH & USER PROFILE STATES (NETFLIX STANDARD) ──
   const [isUserLoggedIn, setIsUserLoggedIn] = useState<boolean>(false);
   const [authMode, setAuthMode] = useState<'register' | 'login'>('register');
@@ -5149,6 +5253,14 @@ export default function CinemaApp() {
                             allowsFullscreenVideo
                             javaScriptEnabled
                             domStorageEnabled
+                            onError={(syntheticEvent) => {
+                              const { nativeEvent } = syntheticEvent;
+                              reportDebugError('Trailer WebView', nativeEvent?.description || 'Không tải được Trailer', `URL: ${trailerEmbedSrc}`);
+                            }}
+                            onHttpError={(syntheticEvent) => {
+                              const { nativeEvent } = syntheticEvent;
+                              reportDebugError('Trailer HTTP Error', `HTTP ${nativeEvent?.statusCode}`, `URL: ${trailerEmbedSrc}`);
+                            }}
                           />
                         )
                       ) : (
@@ -8078,6 +8190,22 @@ export default function CinemaApp() {
                             javaScriptEnabled
                             domStorageEnabled
                             startInLoadingState
+                            onError={(syntheticEvent) => {
+                              const { nativeEvent } = syntheticEvent;
+                              reportDebugError(
+                                'Trình Phát Phim (WebView)',
+                                nativeEvent?.description || 'Không thể phát luồng video này',
+                                `Mode: ${previewPlayerMode}\nStream: ${previewVideoUrl || 'N/A'}\nEmbed: ${previewEmbedUrl || 'N/A'}`
+                              );
+                            }}
+                            onHttpError={(syntheticEvent) => {
+                              const { nativeEvent } = syntheticEvent;
+                              reportDebugError(
+                                'Lỗi HTTP Luồng Phim',
+                                `Máy chủ trả về mã HTTP ${nativeEvent?.statusCode}`,
+                                `URL: ${nativeEvent?.url || targetUri}`
+                              );
+                            }}
                             renderLoading={() => (
                               <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: '#000000', justifyContent: 'center', alignItems: 'center' }}>
                                 <ActivityIndicator size="large" color={themePalette.accent} />
@@ -9242,6 +9370,82 @@ export default function CinemaApp() {
       )}
 
       {/* ═══════════════════════════════════════════════════════════════ */}
+      {/* 🐞 POPUP DEBUG THÔNG BÁO LỖI CHI TIẾT (CHẠY TRÊN ĐIỆN THOẠI & WEB) */}
+      {/* ═══════════════════════════════════════════════════════════════ */}
+      <Modal
+        visible={!!debugErrorPopup}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setDebugErrorPopup(null)}
+      >
+        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.82)', justifyContent: 'center', alignItems: 'center', padding: 18 }}>
+          <View style={{ width: '100%', maxWidth: 420, backgroundColor: '#14141B', borderRadius: 20, padding: 18, borderWidth: 1.5, borderColor: '#EF4444' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                <View style={{ width: 32, height: 32, borderRadius: 10, backgroundColor: 'rgba(239, 68, 68, 0.18)', justifyContent: 'center', alignItems: 'center' }}>
+                  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
+                    <SvgCircle cx="12" cy="12" r="10" stroke="#EF4444" strokeWidth="2.2" />
+                    <SvgLine x1="12" y1="7" x2="12" y2="13" stroke="#EF4444" strokeWidth="2.4" strokeLinecap="round" />
+                    <SvgCircle cx="12" cy="17" r="1.3" fill="#EF4444" />
+                  </Svg>
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text numberOfLines={1} style={{ fontSize: 15, fontWeight: '900', color: '#EF4444' }}>
+                    {debugErrorPopup?.title || 'Thông Báo Lỗi Debug'}
+                  </Text>
+                  <Text style={{ fontSize: 10.5, color: '#8E8E93' }}>
+                    Thời gian: {debugErrorPopup?.time}
+                  </Text>
+                </View>
+              </View>
+              <TouchableOpacity
+                onPress={() => setDebugErrorPopup(null)}
+                style={{ width: 30, height: 30, borderRadius: 15, backgroundColor: '#22222A', justifyContent: 'center', alignItems: 'center' }}
+              >
+                <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                  <SvgPath d="M18 6L6 18M6 6L18 18" stroke="#FFFFFF" strokeWidth="2.4" strokeLinecap="round" />
+                </Svg>
+              </TouchableOpacity>
+            </View>
+
+            <View style={{ backgroundColor: 'rgba(239, 68, 68, 0.1)', borderRadius: 12, padding: 12, marginBottom: 10, borderWidth: 1, borderColor: 'rgba(239, 68, 68, 0.25)' }}>
+              <Text style={{ fontSize: 13, fontWeight: '800', color: '#FFFFFF', lineHeight: 19 }}>
+                {debugErrorPopup?.message}
+              </Text>
+            </View>
+
+            {debugErrorPopup?.details ? (
+              <ScrollView style={{ maxHeight: 170, backgroundColor: '#09090D', borderRadius: 10, padding: 10, marginBottom: 12, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)' }}>
+                <Text style={{ fontSize: 11, color: '#9CA3AF', fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace' }}>
+                  {debugErrorPopup.details}
+                </Text>
+              </ScrollView>
+            ) : null}
+
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <TouchableOpacity
+                activeOpacity={0.8}
+                onPress={() => {
+                  const fullTxt = `[${debugErrorPopup?.source}] ${debugErrorPopup?.message}\n${debugErrorPopup?.details || ''}`;
+                  Share.share({ message: fullTxt }).catch(() => {});
+                }}
+                style={{ flex: 1, backgroundColor: '#22222A', paddingVertical: 11, borderRadius: 12, alignItems: 'center' }}
+              >
+                <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#FFFFFF' }}>Chia Sẻ / Copy Lỗi</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                activeOpacity={0.8}
+                onPress={() => setDebugErrorPopup(null)}
+                style={{ flex: 1, backgroundColor: '#EF4444', paddingVertical: 11, borderRadius: 12, alignItems: 'center' }}
+              >
+                <Text style={{ fontSize: 12.5, fontWeight: '900', color: '#FFFFFF' }}>Đã Hiểu & Đóng</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ═══════════════════════════════════════════════════════════════ */}
       {/* 🚀 ANIMATION LOAD APP / SPLASH SCREEN MƯỢT MÀ CHUẨN ĐIỆN ẢNH   */}
       {/* ═══════════════════════════════════════════════════════════════ */}
       {appIsLoading && (
@@ -9284,5 +9488,13 @@ export default function CinemaApp() {
       )}
 
     </View>
+  );
+}
+
+export default function App() {
+  return (
+    <CineFreeErrorBoundary>
+      <CinemaApp />
+    </CineFreeErrorBoundary>
   );
 }
