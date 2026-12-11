@@ -1,0 +1,109 @@
+{
+  "expo": {
+    "name": "CineFree",
+    "slug": "cinema-vip",
+    "version": "2.0.3",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#070709",
+    "primaryColor": "#E50914",
+    "splash": {
+      "image": "./assets/cinefree-logo.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#070709"
+    },
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.cinemavip.app",
+      "infoPlist": {
+        "LSApplicationQueriesSchemes": [
+          "zalo",
+          "fb",
+          "fb-messenger",
+          "instagram",
+          "tiktok",
+          "snssdk1180",
+          "youtube",
+          "tg",
+          "whatsapp",
+          "twitter",
+          "spotify",
+          "netflix",
+          "googlechrome",
+          "comgooglemaps",
+          "momo",
+          "vnpayqr",
+          "shopeevn",
+          "grab",
+          "capcut",
+          "discord",
+          "threads",
+          "pinterest",
+          "linkedin",
+          "reddit",
+          "viber",
+          "lazada",
+          "tiki",
+          "be",
+          "baemin",
+          "chatgpt",
+          "canva"
+        ],
+        "NSFaceIDUsageDescription": "LockX sử dụng Face ID để xác thực và bảo vệ an toàn cho tài khoản và két sắt của bạn.",
+        "NSMicrophoneUsageDescription": "LockX cần quyền micro để thực hiện cuộc gọi thoại bảo mật.",
+        "NSCameraUsageDescription": "LockX cần quyền camera để chụp ảnh đại diện và quét mã.",
+        "NSPhotoLibraryUsageDescription": "LockX cần quyền truy cập thư viện ảnh để đổi ảnh đại diện và lưu tệp.",
+        "UIFileSharingEnabled": true,
+        "LSSupportsOpeningDocumentsInPlace": true,
+        "UIBackgroundModes": [
+          "audio",
+          "remote-notification"
+        ],
+        "UIViewControllerBasedStatusBarAppearance": false,
+        "CADisableMinimumFrameDurationOnPhone": true,
+        "CADisableMinimumFrameDuration": true,
+        "NSSupportsLiveActivities": true,
+        "NSSupportsLiveActivitiesFrequentUpdates": true,
+        "NSAppTransportSecurity": {
+          "NSAllowsArbitraryLoads": true
+        }
+      }
+    },
+    "android": {
+      "package": "com.cinemavip.app",
+      "hardwareAccelerated": true,
+      "adaptiveIcon": {
+        "backgroundColor": "#000000",
+        "foregroundImage": "./assets/android-icon-foreground.png"
+      }
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-font",
+      "expo-asset",
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "LockX sử dụng Face ID để xác thực và bảo vệ an toàn cho tài khoản và két sắt của bạn."
+        }
+      ],
+      "expo-audio",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "LockX cần quyền truy cập camera để quét mã QR kết bạn và bảo mật."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/icon.png",
+          "color": "#0A84FF"
+        }
+      ]
+    ]
+  }
+}
