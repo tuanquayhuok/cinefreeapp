@@ -1917,11 +1917,14 @@ function CinemaApp() {
     return DISTINCT_CINEMA_POSTERS[idx];
   };
 
-  // Danh sách tổng hợp toàn bộ phim (Phim vừa cào hiển thị lên đầu Trang Chủ)
+  // Danh sách tổng hợp toàn bộ phim (Chỉ giữ phim có ảnh poster thật hợp lệ, ưu tiên phim mới nhất từ PhimAPI)
   const allCatalogMovies = useMemo(() => {
     const seen = new Set<string>();
     const result: any[] = [];
-    for (const m of [...newlyScrapedMovies, ...CINEMA_FEATURED_BANNERS, ...NEW_VN_CANDIDATE_MOVIES, ...REAL_GHINPHIMZ_VN_MOVIES]) {
+    const verifiedStatic = [...CINEMA_FEATURED_BANNERS, ...NEW_VN_CANDIDATE_MOVIES, ...REAL_GHINPHIMZ_VN_MOVIES].filter(
+      (m: any) => isValidPosterUrl(m.image) || isValidPosterUrl(m.poster_url)
+    );
+    for (const m of [...newlyScrapedMovies, ...verifiedStatic]) {
       const code = String(m.code || '').trim();
       if (!code || seen.has(code)) continue;
       seen.add(code);
@@ -3525,6 +3528,7 @@ function CinemaApp() {
               return isNaN(n) ? 0 : n;
             };
             const top10Trending = [...allCatalogMovies]
+              .filter((m: any) => isValidPosterUrl(m.image) || isValidPosterUrl(m.poster_url))
               .sort((a: any, b: any) => parseViewsNum(b.views) - parseViewsNum(a.views))
               .slice(0, 10);
             const newlyUpdatedList = [...allCatalogMovies]
@@ -8372,100 +8376,6 @@ function CinemaApp() {
                         );
                       })()}
                     </View>
-
-                    {/* ── THANH CHỨC NĂNG CHỈNH IFRAME (CHỈ HIỆN TRÊN WEB, ẨN TRÊN MOBILE) ── */}
-                    {Platform.OS === 'web' && (
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        paddingHorizontal: 14,
-                        paddingVertical: 7,
-                        backgroundColor: '#0A0A0E',
-                        borderBottomWidth: 1,
-                        borderBottomColor: 'rgba(255, 255, 255, 0.08)',
-                      }}
-                    >
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <Text style={{ fontSize: 11, fontWeight: '700', color: '#8E8E93' }}>Chỉnh Iframe:</Text>
-                        <TouchableOpacity
-                          activeOpacity={0.8}
-                          onPress={() => setCinemaPlayerFitMode('standard')}
-                          style={{
-                            paddingHorizontal: 8,
-                            paddingVertical: 4,
-                            borderRadius: 5,
-                            backgroundColor: cinemaPlayerFitMode === 'standard' ? '#E50914' : 'rgba(255, 255, 255, 0.08)',
-                            borderWidth: 1,
-                            borderColor: cinemaPlayerFitMode === 'standard' ? '#E50914' : 'rgba(255, 255, 255, 0.12)',
-                          }}
-                        >
-                          <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#FFFFFF' }}>Chuẩn Vừa Màn</Text>
-                        </TouchableOpacity>
-
-                        <TouchableOpacity
-                          activeOpacity={0.8}
-                          onPress={() => setCinemaPlayerFitMode('expand')}
-                          style={{
-                            paddingHorizontal: 8,
-                            paddingVertical: 4,
-                            borderRadius: 5,
-                            backgroundColor: cinemaPlayerFitMode === 'expand' ? '#E50914' : 'rgba(255, 255, 255, 0.08)',
-                            borderWidth: 1,
-                            borderColor: cinemaPlayerFitMode === 'expand' ? '#E50914' : 'rgba(255, 255, 255, 0.12)',
-                          }}
-                        >
-                          <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#FFFFFF' }}>Phóng To Mất Đen</Text>
-                        </TouchableOpacity>
-                      </View>
-
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <TouchableOpacity
-                          activeOpacity={0.8}
-                          onPress={toggleCinemaFullscreen}
-                          style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 4,
-                            paddingHorizontal: 8,
-                            paddingVertical: 4,
-                            borderRadius: 5,
-                            backgroundColor: cinemaIsFullscreen ? '#007AFF' : 'rgba(255, 255, 255, 0.08)',
-                            borderWidth: 1,
-                            borderColor: 'rgba(255, 255, 255, 0.12)',
-                          }}
-                        >
-                          <Svg width={11} height={11} viewBox="0 0 24 24" fill="none">
-                            <SvgPath d="M8 3H5C3.9 3 3 3.9 3 5V8M21 8V5C21 3.9 20.1 3 19 3H16M16 21H19C20.1 21 21 20.1 21 19V16M3 16V19C3 20.1 3.9 21 5 21H8" stroke="#FFFFFF" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-                          </Svg>
-                          <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#FFFFFF' }}>Toàn Màn</Text>
-                        </TouchableOpacity>
-
-                        <TouchableOpacity
-                          activeOpacity={0.8}
-                          onPress={toggleCinemaPiP}
-                          style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 3,
-                            paddingHorizontal: 8,
-                            paddingVertical: 4,
-                            borderRadius: 5,
-                            backgroundColor: cinemaIsPiPActive ? '#007AFF' : 'rgba(255, 255, 255, 0.08)',
-                            borderWidth: 1,
-                            borderColor: 'rgba(255, 255, 255, 0.12)',
-                          }}
-                        >
-                          <Svg width={11} height={11} viewBox="0 0 24 24" fill="none">
-                            <SvgRect x="2" y="4" width="20" height="16" rx="3" stroke="#FFFFFF" strokeWidth="2" />
-                            <SvgRect x="12" y="11" width="8" height="6" rx="1.5" fill={cinemaIsPiPActive ? '#FFFFFF' : '#E50914'} />
-                          </Svg>
-                          <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#FFFFFF' }}>PiP</Text>
-                        </TouchableOpacity>
-                      </View>
-                    </View>
-                    )}
                   </View>
                 );
               })()}
