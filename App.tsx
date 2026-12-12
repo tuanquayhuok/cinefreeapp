@@ -212,7 +212,25 @@ function CinemaApp() {
   const splashScaleAnim = useRef(new Animated.Value(0.92)).current;
   const splashPulseAnim = useRef(new Animated.Value(0.7)).current;
 
-  const [activeMainTab, setActiveMainTab] = useState<'home' | 'ranking' | 'search' | 'settings' | 'profile'>('home');
+  const [activeMainTab, setActiveMainTab] = useState<'home' | 'ranking' | 'search' | 'settings' | 'profile' | 'watchRoom'>('home');
+  const [watchRoomStep, setWatchRoomStep] = useState<'lobby' | 'room'>('lobby');
+  const [watchRoomLobbyTab, setWatchRoomLobbyTab] = useState<'create' | 'join'>('create');
+  const [watchRoomCode, setWatchRoomCode] = useState<string>('');
+  const [watchRoomJoinInput, setWatchRoomJoinInput] = useState<string>('');
+  const [watchRoomNameInput, setWatchRoomNameInput] = useState<string>('');
+  const [watchRoomRole, setWatchRoomRole] = useState<'host' | 'guest'>('host');
+  const [watchRoomSelectedMovie, setWatchRoomSelectedMovie] = useState<any>(null);
+  const [watchRoomHostName, setWatchRoomHostName] = useState<string>('');
+  const [watchRoomGuestName, setWatchRoomGuestName] = useState<string>('');
+  const [watchRoomHostReady, setWatchRoomHostReady] = useState<boolean>(false);
+  const [watchRoomGuestReady, setWatchRoomGuestReady] = useState<boolean>(false);
+  const [watchRoomIsPlaying, setWatchRoomIsPlaying] = useState<boolean>(false);
+  const [watchRoomIsJoining, setWatchRoomIsJoining] = useState<boolean>(false);
+  const [watchRoomMessages, setWatchRoomMessages] = useState<Array<{ id: string; user: string; text: string; time: string }>>([]);
+  const [watchRoomChatInput, setWatchRoomChatInput] = useState<string>('');
+  const watchRoomWsRef = useRef<WebSocket | null>(null);
+  const watchRoomBcRef = useRef<any>(null);
+  const watchRoomClientId = useRef<string>(`u_${Math.random().toString(36).slice(2, 9)}`).current;
   const [librarySubTab, setLibrarySubTab] = useState<'scraper' | 'watchLater' | 'history' | 'favorites'>('watchLater');
   const [watchLaterMovies, setWatchLaterMovies] = useState<Array<any>>([]);
   const [favoriteMovies, setFavoriteMovies] = useState<Array<any>>([]);
@@ -2948,6 +2966,237 @@ function CinemaApp() {
     setCommentInputText('');
   };
 
+  // ═══════════════════════════════════════════════════════════════
+  // WATCH PARTY SYNC ENGINE (PHÁT PHIM ĐỒNG BỘ 2 THIẾT BỊ KHÔNG DELAY)
+  // ═══════════════════════════════════════════════════════════════
+  const publishWatchPartyEvent = useCallback((code: string, payload: any) => {
+    if (!code) return;
+    const msgObj = { ...payload, senderId: watchRoomClientId, ts: Date.now() };
+    const serialized = JSON.stringify(msgObj);
+    try {
+      if (watchRoomBcRef.current) {
+        watchRoomBcRef.current.postMessage({ code, ...msgObj });
+      }
+    } catch {}
+    fetch(`https://ntfy.sh/cinefree_wp_${code}`, {
+      method: 'POST',
+      body: serialized,
+    }).catch(() => {});
+  }, [watchRoomClientId]);
+
+  const applyWatchPartyEvent = useCallback((ev: any) => {
+    if (!ev || !ev.type) return;
+    if (ev.type === 'ROOM_INIT') {
+      if (ev.movie) setWatchRoomSelectedMovie(ev.movie);
+      if (ev.hostName) setWatchRoomHostName(ev.hostName);
+      if (typeof ev.hostReady === 'boolean') setWatchRoomHostReady(ev.hostReady);
+    } else if (ev.type === 'GUEST_JOIN') {
+      setWatchRoomGuestName(ev.guestName || 'Bạn Bè');
+      setWatchRoomMessages((prev) => {
+        if (prev.some((m) => m.id === `sys-join-${ev.ts}`)) return prev;
+        return [...prev, { id: `sys-join-${ev.ts || Date.now()}`, user: 'Hệ Thống', text: `${ev.guestName || 'Bạn Bè'} đã tham gia phòng!`, time: 'Vừa xong' }];
+      });
+    } else if (ev.type === 'READY_UPDATE') {
+      if (ev.role === 'host') setWatchRoomHostReady(!!ev.ready);
+      if (ev.role === 'guest') setWatchRoomGuestReady(!!ev.ready);
+      if (ev.bothReady) {
+        setWatchRoomIsPlaying(true);
+      }
+    } else if (ev.type === 'PLAYBACK_SYNC') {
+      setWatchRoomIsPlaying(!!ev.isPlaying);
+    } else if (ev.type === 'CHAT') {
+      setWatchRoomMessages((prev) => {
+        if (prev.some((m) => m.id === ev.msgId)) return prev;
+        return [...prev, { id: ev.msgId || `wp-${Date.now()}`, user: ev.user || 'Thành Viên', text: ev.text || '', time: ev.time || 'Vừa xong' }];
+      });
+    }
+  }, []);
+
+  const connectWatchPartyRoom = useCallback((code: string) => {
+    try { watchRoomWsRef.current?.close(); } catch {}
+    try { watchRoomBcRef.current?.close(); } catch {}
+
+    if (typeof BroadcastChannel !== 'undefined') {
+      const bc = new BroadcastChannel('cinefree_watch_party');
+      bc.onmessage = (e: any) => {
+        if (e?.data?.code === code && e?.data?.senderId !== watchRoomClientId) {
+          applyWatchPartyEvent(e.data);
+        }
+      };
+      watchRoomBcRef.current = bc;
+    }
+
+    try {
+      const ws = new WebSocket(`wss://ntfy.sh/cinefree_wp_${code}/ws`);
+      ws.onmessage = (event: any) => {
+        try {
+          const outer = JSON.parse(event.data);
+          if (outer?.event === 'message' && outer?.message) {
+            const inner = JSON.parse(outer.message);
+            if (inner?.senderId !== watchRoomClientId) {
+              applyWatchPartyEvent(inner);
+            }
+          }
+        } catch {}
+      };
+      watchRoomWsRef.current = ws;
+    } catch {}
+  }, [applyWatchPartyEvent, watchRoomClientId]);
+
+  useEffect(() => {
+    return () => {
+      try { watchRoomWsRef.current?.close(); } catch {}
+      try { watchRoomBcRef.current?.close(); } catch {}
+    };
+  }, []);
+
+  const handleCreateWatchPartyRoom = async () => {
+    const baseMovie = watchRoomSelectedMovie || allCatalogMovies[0];
+    if (!baseMovie) return;
+    setWatchRoomIsJoining(true);
+    let readyMovie = { ...baseMovie };
+    if (!readyMovie.streamUrl && !readyMovie.embedUrl) {
+      const detail = await fetchCinemaMovieDetail(readyMovie.slug || readyMovie.code || '', readyMovie.title);
+      if (detail?.episodes?.[0]) {
+        readyMovie.streamUrl = detail.episodes[0].m3u8 || '';
+        readyMovie.embedUrl = detail.episodes[0].embed || '';
+      }
+    }
+    const newCode = String(Math.floor(100000 + Math.random() * 900000));
+    const hostAuthor = userProfileName || 'Chủ Phòng VIP';
+    setWatchRoomSelectedMovie(readyMovie);
+    setWatchRoomCode(newCode);
+    setWatchRoomRole('host');
+    setWatchRoomHostName(hostAuthor);
+    setWatchRoomGuestName('');
+    setWatchRoomHostReady(false);
+    setWatchRoomGuestReady(false);
+    setWatchRoomIsPlaying(false);
+    setWatchRoomMessages([{ id: `sys-c-${Date.now()}`, user: 'Hệ Thống', text: `Phòng ${newCode} đã được tạo. Chia sẻ mã 6 số để bạn bè tham gia!`, time: 'Vừa xong' }]);
+    connectWatchPartyRoom(newCode);
+    const roomPayload = {
+      type: 'ROOM_INIT',
+      hostName: hostAuthor,
+      hostReady: false,
+      movie: {
+        code: readyMovie.code,
+        slug: readyMovie.slug,
+        title: readyMovie.title,
+        image: getCinemaMovieImage(readyMovie),
+        streamUrl: readyMovie.streamUrl || readyMovie.hlsUrl || '',
+        embedUrl: readyMovie.embedUrl || '',
+        year: readyMovie.year,
+        duration: readyMovie.duration,
+      },
+    };
+    AsyncStorage.setItem(`cinefree_wp_local_${newCode}`, JSON.stringify(roomPayload)).catch(() => {});
+    publishWatchPartyEvent(newCode, roomPayload);
+    setWatchRoomStep('room');
+    setWatchRoomIsJoining(false);
+    triggerToast(`Đã tạo phòng mã ${newCode}!`, 'Phòng Xem Chung', 'success');
+  };
+
+  const handleJoinWatchPartyRoom = async () => {
+    const cleanCode = watchRoomJoinInput.replace(/\D/g, '').trim();
+    if (cleanCode.length !== 6) {
+      triggerToast('Vui lòng nhập đủ 6 chữ số mã phòng!', 'Mã Phòng Không Hợp Lệ', 'warning');
+      return;
+    }
+    setWatchRoomIsJoining(true);
+    let foundInit: any = null;
+    try {
+      const res = await fetch(`https://ntfy.sh/cinefree_wp_${cleanCode}/json?poll=1&since=60m`);
+      if (res.ok) {
+        const txt = await res.text();
+        const lines = txt.trim().split('\n').filter(Boolean);
+        for (const ln of lines) {
+          try {
+            const outer = JSON.parse(ln);
+            if (outer?.event === 'message' && outer?.message) {
+              const inner = JSON.parse(outer.message);
+              if (inner?.type === 'ROOM_INIT') foundInit = inner;
+              if (inner?.type === 'READY_UPDATE' && inner.role === 'host') {
+                setWatchRoomHostReady(!!inner.ready);
+              }
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+
+    if (!foundInit) {
+      try {
+        const localRaw = await AsyncStorage.getItem(`cinefree_wp_local_${cleanCode}`);
+        if (localRaw) foundInit = JSON.parse(localRaw);
+      } catch {}
+    }
+
+    if (!foundInit || !foundInit.movie) {
+      setWatchRoomIsJoining(false);
+      triggerToast(`Không tìm thấy phòng có mã ${cleanCode} hoặc phòng đã đóng!`, 'Không Tìm Thấy Phòng', 'warning');
+      return;
+    }
+
+    const guestAuthor = userProfileName || 'Bạn Bè (User 2)';
+    setWatchRoomCode(cleanCode);
+    setWatchRoomRole('guest');
+    setWatchRoomSelectedMovie(foundInit.movie);
+    setWatchRoomHostName(foundInit.hostName || 'Chủ Phòng');
+    setWatchRoomHostReady(!!foundInit.hostReady);
+    setWatchRoomGuestName(guestAuthor);
+    setWatchRoomGuestReady(false);
+    setWatchRoomIsPlaying(false);
+    setWatchRoomMessages([{ id: `sys-j-${Date.now()}`, user: 'Hệ Thống', text: `Bạn đã vào phòng ${cleanCode} cùng ${foundInit.hostName || 'Chủ Phòng'}!`, time: 'Vừa xong' }]);
+    connectWatchPartyRoom(cleanCode);
+    publishWatchPartyEvent(cleanCode, { type: 'GUEST_JOIN', guestName: guestAuthor });
+    setWatchRoomStep('room');
+    setWatchRoomIsJoining(false);
+    triggerToast(`Đã vào phòng ${cleanCode}! Hãy bấm Sẵn Sàng để phát phim.`, 'Vào Phòng Thành Công', 'success');
+  };
+
+  const handleToggleWatchReady = () => {
+    if (watchRoomRole === 'host') {
+      const nextHostReady = !watchRoomHostReady;
+      setWatchRoomHostReady(nextHostReady);
+      const bothReady = nextHostReady && watchRoomGuestReady && !!watchRoomGuestName;
+      publishWatchPartyEvent(watchRoomCode, { type: 'READY_UPDATE', role: 'host', ready: nextHostReady, bothReady });
+      if (bothReady) {
+        setWatchRoomIsPlaying(true);
+        triggerToast('Cả 2 đã sẵn sàng! Đang phát trực tiếp đồng bộ...', 'Bắt Đầu Phát', 'success');
+      }
+    } else {
+      const nextGuestReady = !watchRoomGuestReady;
+      setWatchRoomGuestReady(nextGuestReady);
+      const bothReady = watchRoomHostReady && nextGuestReady;
+      publishWatchPartyEvent(watchRoomCode, { type: 'READY_UPDATE', role: 'guest', ready: nextGuestReady, bothReady });
+      if (bothReady) {
+        setWatchRoomIsPlaying(true);
+        triggerToast('Cả 2 đã sẵn sàng! Đang phát trực tiếp đồng bộ...', 'Bắt Đầu Phát', 'success');
+      }
+    }
+  };
+
+  const handleSendWatchPartyChat = () => {
+    if (!watchRoomChatInput.trim() || !watchRoomCode) return;
+    const msgId = `wp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const sender = userProfileName || (watchRoomRole === 'host' ? 'Chủ Phòng' : 'User 2');
+    const txt = watchRoomChatInput.trim();
+    setWatchRoomMessages((prev) => [...prev, { id: msgId, user: sender, text: txt, time: 'Vừa xong' }]);
+    publishWatchPartyEvent(watchRoomCode, { type: 'CHAT', msgId, user: sender, text: txt, time: 'Vừa xong' });
+    setWatchRoomChatInput('');
+  };
+
+  const handleLeaveWatchPartyRoom = () => {
+    try { watchRoomWsRef.current?.close(); } catch {}
+    try { watchRoomBcRef.current?.close(); } catch {}
+    setWatchRoomIsPlaying(false);
+    setWatchRoomStep('lobby');
+    setWatchRoomCode('');
+    setWatchRoomGuestName('');
+    setWatchRoomHostReady(false);
+    setWatchRoomGuestReady(false);
+  };
+
   const fetchCinemaMovieDetail = async (slug: string, fallbackTitle?: string) => {
     setCinemaIsLoadingDetail(true);
     try {
@@ -3174,7 +3423,7 @@ function CinemaApp() {
           {/* ═══════════════════════════════════════════════════════════════ */}
           {/* CINEMA HUB HEADER (CHỐNG HOÀN TOÀN ĐÈ CHỮ VỚI TAI THỎ / NOTCH)    */}
           {/* ═══════════════════════════════════════════════════════════════ */}
-          {activeMainTab !== 'profile' && (
+          {activeMainTab !== 'profile' && activeMainTab !== 'watchRoom' && (
           <View
             style={[
               {
@@ -3335,7 +3584,8 @@ function CinemaApp() {
                           activeOpacity={0.75}
                           onPress={() => {
                             setIsHeaderMenuOpen(false);
-                            setShowCreateRoomModal(true);
+                            setWatchRoomStep('lobby');
+                            setActiveMainTab('watchRoom');
                           }}
                           style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 10, paddingHorizontal: 12, borderRadius: 12, backgroundColor: themePalette.accentSoft, borderWidth: 1, borderColor: themePalette.accent }}
                         >
@@ -6436,6 +6686,383 @@ function CinemaApp() {
       {/* ========================================================================= */}
       
                 {/* ═══════════════════════════════════════════════════════════════ */}
+      {/* TAB RIÊNG: TẠO & THAM GIA PHÒNG XEM PHIM ĐỒNG BỘ 6 SỐ (WATCH PARTY) */}
+      {/* ═══════════════════════════════════════════════════════════════ */}
+      {activeMainTab === 'watchRoom' && (
+        <View style={{ flex: 1, backgroundColor: themePalette.bg }}>
+          {/* Header Riêng Của Trang Phòng Xem Chung */}
+          <View
+            style={[
+              {
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                paddingHorizontal: 14,
+                paddingTop: Platform.OS === 'web' ? 12 : 8,
+                paddingBottom: 10,
+                backgroundColor: themePalette.surface,
+                borderBottomWidth: 1,
+                borderBottomColor: themePalette.border,
+              },
+              glassWebStyle,
+            ]}
+          >
+            <TouchableOpacity
+              activeOpacity={0.8}
+              onPress={() => {
+                if (watchRoomStep === 'room') {
+                  handleLeaveWatchPartyRoom();
+                } else {
+                  setActiveMainTab('home');
+                }
+              }}
+              style={{ flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 16, backgroundColor: themePalette.card, borderWidth: 1, borderColor: themePalette.border }}
+            >
+              <Svg width={15} height={15} viewBox="0 0 24 24" fill="none">
+                <SvgPath d="M15 19L8 12L15 5" stroke={isLight ? '#000000' : '#FFFFFF'} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+              </Svg>
+              <Text style={{ fontSize: 12, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>
+                {watchRoomStep === 'room' ? 'Rời Phòng' : 'Trang Chủ'}
+              </Text>
+            </TouchableOpacity>
+
+            <Text style={{ fontSize: 15, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>
+              {watchRoomStep === 'room' ? `Phòng #${watchRoomCode}` : 'Xem Phim Cùng Bạn Bè'}
+            </Text>
+
+            <View style={{ width: 78 }} />
+          </View>
+
+          {watchRoomStep === 'lobby' ? (
+            <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
+              {/* Tabs Tạo Phòng / Nhập Code 6 Số */}
+              <View style={{ flexDirection: 'row', backgroundColor: themePalette.card, borderRadius: 14, padding: 4, borderWidth: 1, borderColor: themePalette.border, marginBottom: 16, gap: 4 }}>
+                {[
+                  { key: 'create', label: 'Tạo Phòng Mới (Ra Mã 6 Số)' },
+                  { key: 'join', label: 'Nhập Mã 6 Số Vào Phòng' },
+                ].map((tb) => {
+                  const act = watchRoomLobbyTab === tb.key;
+                  return (
+                    <TouchableOpacity
+                      key={tb.key}
+                      activeOpacity={0.8}
+                      onPress={() => setWatchRoomLobbyTab(tb.key as any)}
+                      style={{ flex: 1, paddingVertical: 10, borderRadius: 10, backgroundColor: act ? themePalette.accent : 'transparent', alignItems: 'center' }}
+                    >
+                      <Text style={{ fontSize: 11.5, fontWeight: '800', color: act ? '#FFFFFF' : '#8E8E93' }}>{tb.label}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {watchRoomLobbyTab === 'create' ? (
+                <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border }}>
+                  <Text style={{ fontSize: 12, fontWeight: '900', color: '#8E8E93', letterSpacing: 0.6, marginBottom: 10 }}>
+                    1. CHỌN PHIM PHÁT TRONG PHÒNG
+                  </Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10, marginBottom: 16 }}>
+                    {allCatalogMovies.slice(0, 12).map((mv: any, mIdx: number) => {
+                      const activeMv = (watchRoomSelectedMovie?.code || allCatalogMovies[0]?.code) === mv.code;
+                      return (
+                        <TouchableOpacity
+                          key={`wp-mv-${mIdx}-${mv.code}`}
+                          activeOpacity={0.85}
+                          onPress={() => setWatchRoomSelectedMovie(mv)}
+                          style={{
+                            width: 106,
+                            borderRadius: 12,
+                            overflow: 'hidden',
+                            borderWidth: activeMv ? 2 : 1,
+                            borderColor: activeMv ? themePalette.accent : themePalette.border,
+                            backgroundColor: isLight ? '#F2F2F7' : '#09090E',
+                          }}
+                        >
+                          <Image source={{ uri: getCinemaMovieImage(mv) }} style={{ width: '100%', height: 138 }} resizeMode="cover" />
+                          <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF', padding: 6 }}>
+                            {mv.title}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+
+                  <Text style={{ fontSize: 12, fontWeight: '900', color: '#8E8E93', letterSpacing: 0.6, marginBottom: 8 }}>
+                    2. TÊN PHÒNG (TÙY CHỌN)
+                  </Text>
+                  <TextInput
+                    value={watchRoomNameInput}
+                    onChangeText={setWatchRoomNameInput}
+                    placeholder="VD: Phòng xem tối nay cùng bạn bè..."
+                    placeholderTextColor="#71717A"
+                    style={{
+                      backgroundColor: isLight ? '#F2F2F7' : '#0C0C12',
+                      borderWidth: 1,
+                      borderColor: themePalette.border,
+                      borderRadius: 12,
+                      paddingHorizontal: 14,
+                      paddingVertical: 11,
+                      color: isLight ? '#000000' : '#FFFFFF',
+                      fontSize: 13,
+                      marginBottom: 16,
+                    }}
+                  />
+
+                  <TouchableOpacity
+                    activeOpacity={0.85}
+                    disabled={watchRoomIsJoining}
+                    onPress={handleCreateWatchPartyRoom}
+                    style={{
+                      backgroundColor: themePalette.accent,
+                      paddingVertical: 14,
+                      borderRadius: 14,
+                      alignItems: 'center',
+                      flexDirection: 'row',
+                      justifyContent: 'center',
+                      gap: 8,
+                    }}
+                  >
+                    {watchRoomIsJoining && <ActivityIndicator size="small" color="#FFFFFF" />}
+                    <Text style={{ fontSize: 14, fontWeight: '900', color: '#FFFFFF' }}>
+                      TẠO PHÒNG & LẤY MÃ 6 SỐ
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 18, borderWidth: 1, borderColor: themePalette.border }}>
+                  <Text style={{ fontSize: 15, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', textAlign: 'center', marginBottom: 6 }}>
+                    Nhập Mã Phòng 6 Chữ Số
+                  </Text>
+                  <Text style={{ fontSize: 12, color: '#8E8E93', textAlign: 'center', marginBottom: 16 }}>
+                    Nhập mã 6 số do chủ phòng gửi để đồng bộ xem phim trực tiếp không delay.
+                  </Text>
+                  <TextInput
+                    value={watchRoomJoinInput}
+                    onChangeText={(t) => setWatchRoomJoinInput(t.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="000000"
+                    placeholderTextColor="#52525B"
+                    keyboardType="number-pad"
+                    maxLength={6}
+                    style={{
+                      backgroundColor: isLight ? '#F2F2F7' : '#09090D',
+                      borderWidth: 1.5,
+                      borderColor: themePalette.accent,
+                      borderRadius: 16,
+                      paddingVertical: 14,
+                      textAlign: 'center',
+                      fontSize: 28,
+                      fontWeight: '900',
+                      letterSpacing: 10,
+                      color: isLight ? '#000000' : '#FFFFFF',
+                      marginBottom: 16,
+                    }}
+                  />
+                  <TouchableOpacity
+                    activeOpacity={0.85}
+                    disabled={watchRoomIsJoining}
+                    onPress={handleJoinWatchPartyRoom}
+                    style={{
+                      backgroundColor: themePalette.accent,
+                      paddingVertical: 14,
+                      borderRadius: 14,
+                      alignItems: 'center',
+                      flexDirection: 'row',
+                      justifyContent: 'center',
+                      gap: 8,
+                    }}
+                  >
+                    {watchRoomIsJoining && <ActivityIndicator size="small" color="#FFFFFF" />}
+                    <Text style={{ fontSize: 14, fontWeight: '900', color: '#FFFFFF' }}>
+                      VÀO PHÒNG NGAY
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+            </ScrollView>
+          ) : (
+            <ScrollView contentContainerStyle={{ paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
+              {/* KHUNG PHÁT PHIM ĐỒNG BỘ HOẶC PHÒNG CHỜ SẴN SÀNG */}
+              <View style={{ width: '100%', aspectRatio: 16 / 9, maxHeight: 250, backgroundColor: '#050507', position: 'relative', borderBottomWidth: 1, borderBottomColor: themePalette.border }}>
+                {watchRoomIsPlaying ? (
+                  (() => {
+                    const stream = watchRoomSelectedMovie?.streamUrl || '';
+                    const embed = watchRoomSelectedMovie?.embedUrl || (stream ? `https://player.phimapi.com/player/?url=${encodeURIComponent(stream)}` : '');
+                    const isHls = !!stream && stream.includes('.m3u8');
+                    const hlsSrc = stream.replace(/"/g, '&quot;');
+                    const htmlBody = `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;}video{width:100%;height:100%;object-fit:contain;}</style><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script></head><body><video id="v" controls autoplay playsinline webkit-playsinline></video><script>(function(){var s="${hlsSrc}";var v=document.getElementById('v');if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=s;v.play().catch(function(){});}else if(window.Hls&&Hls.isSupported()){var h=new Hls();h.loadSource(s);h.attachMedia(v);h.on(Hls.Events.MANIFEST_PARSED,function(){v.play().catch(function(){});});}else{v.src=s;}})();</script></body></html>`;
+                    if (Platform.OS === 'web') {
+                      return React.createElement('iframe', {
+                        src: embed || 'about:blank',
+                        style: { width: '100%', height: '100%', border: 'none', backgroundColor: '#000' },
+                        allow: 'autoplay; encrypted-media; fullscreen',
+                        allowFullScreen: true,
+                      });
+                    }
+                    return (
+                      <NativeWebView
+                        source={isHls ? { html: htmlBody, baseUrl: 'https://cinefree.app' } : { uri: embed || 'about:blank' }}
+                        style={{ flex: 1, backgroundColor: '#000' }}
+                        allowsInlineMediaPlayback
+                        mediaPlaybackRequiresUserAction={false}
+                        allowsFullscreenVideo
+                        javaScriptEnabled
+                        domStorageEnabled
+                      />
+                    );
+                  })()
+                ) : (
+                  <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', padding: 18 }}>
+                    <Image
+                      source={{ uri: getCinemaMovieImage(watchRoomSelectedMovie) }}
+                      style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, opacity: 0.28 }}
+                      resizeMode="cover"
+                    />
+                    <View style={{ backgroundColor: 'rgba(10, 10, 16, 0.85)', borderRadius: 16, padding: 16, borderWidth: 1, borderColor: themePalette.accent, alignItems: 'center' }}>
+                      <Text style={{ fontSize: 13.5, fontWeight: '900', color: '#FFFFFF', textAlign: 'center' }}>
+                        {!watchRoomGuestName
+                          ? 'Đang chờ User 2 nhập mã 6 số vào phòng...'
+                          : !(watchRoomHostReady && watchRoomGuestReady)
+                          ? 'Đang chờ cả 2 thành viên bấm Sẵn Sàng...'
+                          : 'Đang đồng bộ phát trực tiếp...'}
+                      </Text>
+                      <Text style={{ fontSize: 11, color: '#FBBF24', fontWeight: '800', marginTop: 4 }}>
+                        Phim: {watchRoomSelectedMovie?.title}
+                      </Text>
+                    </View>
+                  </View>
+                )}
+              </View>
+
+              <View style={{ padding: 14, gap: 12 }}>
+                {/* MÃ PHÒNG 6 SỐ + NÚT COPY */}
+                <View style={{ backgroundColor: themePalette.card, borderRadius: 16, padding: 14, borderWidth: 1, borderColor: themePalette.border, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <View>
+                    <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#8E8E93' }}>MÃ PHÒNG 6 SỐ (CHIA SẺ CHO BẠN BÈ)</Text>
+                    <Text style={{ fontSize: 26, fontWeight: '900', color: themePalette.accent, letterSpacing: 6, marginTop: 2 }}>
+                      {watchRoomCode}
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    onPress={() => {
+                      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                        navigator.clipboard.writeText(watchRoomCode).catch(() => {});
+                      }
+                      Share.share({ message: `Vào xem phim "${watchRoomSelectedMovie?.title}" cùng mình trên CineFree! Mã phòng 6 số: ${watchRoomCode}` }).catch(() => {});
+                      triggerToast(`Đã sao chép mã phòng ${watchRoomCode}!`, 'Mã Phòng', 'success');
+                    }}
+                    style={{ backgroundColor: themePalette.accentSoft, borderWidth: 1, borderColor: themePalette.accent, paddingHorizontal: 14, paddingVertical: 9, borderRadius: 12 }}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: '900', color: themePalette.accent }}>Mời / Copy</Text>
+                  </TouchableOpacity>
+                </View>
+
+                {/* TRẠNG THÁI 2 THÀNH VIÊN & NÚT SẴN SÀNG */}
+                <View style={{ backgroundColor: themePalette.card, borderRadius: 16, padding: 14, borderWidth: 1, borderColor: themePalette.border, gap: 10 }}>
+                  <Text style={{ fontSize: 11.5, fontWeight: '900', color: '#8E8E93' }}>TRẠNG THÁI SẴN SÀNG (2/2)</Text>
+                  <View style={{ flexDirection: 'row', gap: 10 }}>
+                    <View style={{ flex: 1, padding: 10, borderRadius: 12, backgroundColor: isLight ? '#F2F2F7' : '#0E0E15', borderWidth: 1, borderColor: watchRoomHostReady ? '#30D158' : themePalette.border }}>
+                      <Text style={{ fontSize: 10, color: '#8E8E93', fontWeight: '700' }}>CHỦ PHÒNG (HOST)</Text>
+                      <Text numberOfLines={1} style={{ fontSize: 12.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', marginTop: 2 }}>
+                        {watchRoomHostName || 'Chủ Phòng'}
+                      </Text>
+                      <Text style={{ fontSize: 10.5, fontWeight: '800', color: watchRoomHostReady ? '#30D158' : '#F59E0B', marginTop: 4 }}>
+                        {watchRoomHostReady ? '✓ Đã Sẵn Sàng' : '• Chưa Sẵn Sàng'}
+                      </Text>
+                    </View>
+
+                    <View style={{ flex: 1, padding: 10, borderRadius: 12, backgroundColor: isLight ? '#F2F2F7' : '#0E0E15', borderWidth: 1, borderColor: watchRoomGuestReady ? '#30D158' : themePalette.border }}>
+                      <Text style={{ fontSize: 10, color: '#8E8E93', fontWeight: '700' }}>KHÁCH MỜI (USER 2)</Text>
+                      <Text numberOfLines={1} style={{ fontSize: 12.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', marginTop: 2 }}>
+                        {watchRoomGuestName || 'Đang chờ vào...'}
+                      </Text>
+                      <Text style={{ fontSize: 10.5, fontWeight: '800', color: !watchRoomGuestName ? '#71717A' : watchRoomGuestReady ? '#30D158' : '#F59E0B', marginTop: 4 }}>
+                        {!watchRoomGuestName ? '• Chưa Tham Gia' : watchRoomGuestReady ? '✓ Đã Sẵn Sàng' : '• Chưa Sẵn Sàng'}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View style={{ flexDirection: 'row', gap: 10 }}>
+                    <TouchableOpacity
+                      activeOpacity={0.85}
+                      onPress={handleToggleWatchReady}
+                      style={{
+                        flex: 1,
+                        backgroundColor: (watchRoomRole === 'host' ? watchRoomHostReady : watchRoomGuestReady) ? '#16A34A' : themePalette.accent,
+                        paddingVertical: 12,
+                        borderRadius: 12,
+                        alignItems: 'center',
+                      }}
+                    >
+                      <Text style={{ fontSize: 13, fontWeight: '900', color: '#FFFFFF' }}>
+                        {(watchRoomRole === 'host' ? watchRoomHostReady : watchRoomGuestReady) ? '✓ ĐÃ SẴN SÀNG' : 'TÔI ĐÃ SẴN SÀNG'}
+                      </Text>
+                    </TouchableOpacity>
+
+                    {watchRoomHostReady && watchRoomGuestReady && (
+                      <TouchableOpacity
+                        activeOpacity={0.85}
+                        onPress={() => {
+                          const nextPlay = !watchRoomIsPlaying;
+                          setWatchRoomIsPlaying(nextPlay);
+                          publishWatchPartyEvent(watchRoomCode, { type: 'PLAYBACK_SYNC', isPlaying: nextPlay });
+                        }}
+                        style={{ paddingHorizontal: 16, paddingVertical: 12, borderRadius: 12, backgroundColor: '#2563EB', alignItems: 'center' }}
+                      >
+                        <Text style={{ fontSize: 12.5, fontWeight: '900', color: '#FFFFFF' }}>
+                          {watchRoomIsPlaying ? 'Tạm Dừng' : 'Phát Ngay'}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                </View>
+
+                {/* CHAT TRỰC TIẾP TRONG PHÒNG */}
+                <View style={{ backgroundColor: themePalette.card, borderRadius: 16, padding: 14, borderWidth: 1, borderColor: themePalette.border }}>
+                  <Text style={{ fontSize: 11.5, fontWeight: '900', color: '#8E8E93', marginBottom: 8 }}>CHAT TRỰC TIẾP TRONG PHÒNG</Text>
+                  <View style={{ maxHeight: 160, gap: 6, marginBottom: 10 }}>
+                    {watchRoomMessages.map((m) => (
+                      <View key={m.id} style={{ flexDirection: 'row', gap: 6 }}>
+                        <Text style={{ fontSize: 11.5, fontWeight: '900', color: m.user === 'Hệ Thống' ? '#F59E0B' : themePalette.accent }}>
+                          {m.user}:
+                        </Text>
+                        <Text style={{ fontSize: 11.5, color: isLight ? '#000000' : '#E5E7EB', flex: 1 }}>{m.text}</Text>
+                      </View>
+                    ))}
+                  </View>
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    <TextInput
+                      value={watchRoomChatInput}
+                      onChangeText={setWatchRoomChatInput}
+                      placeholder="Nhắn tin với bạn bè..."
+                      placeholderTextColor="#71717A"
+                      style={{
+                        flex: 1,
+                        backgroundColor: isLight ? '#F2F2F7' : '#0B0B10',
+                        borderRadius: 10,
+                        paddingHorizontal: 12,
+                        paddingVertical: 8,
+                        color: isLight ? '#000000' : '#FFFFFF',
+                        fontSize: 12.5,
+                        borderWidth: 1,
+                        borderColor: themePalette.border,
+                      }}
+                    />
+                    <TouchableOpacity
+                      activeOpacity={0.8}
+                      onPress={handleSendWatchPartyChat}
+                      style={{ backgroundColor: themePalette.accent, paddingHorizontal: 14, borderRadius: 10, justifyContent: 'center' }}
+                    >
+                      <Text style={{ fontSize: 12, fontWeight: '900', color: '#FFFFFF' }}>Gửi</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              </View>
+            </ScrollView>
+          )}
+        </View>
+      )}
+
+      {/* ═══════════════════════════════════════════════════════════════ */}
       {/* TAB 4: TRANG TÀI KHOẢN RIÊNG BIỆT (NETFLIX STYLE - 100% SVG)     */}
       {/* ═══════════════════════════════════════════════════════════════ */}
       {activeMainTab === 'profile' && (
@@ -8273,7 +8900,7 @@ function CinemaApp() {
 {/* ═══════════════════════════════════════════════════════════════ */}
           {/* 📱 FOOTER NAVIGATION BAR CHUYÊN NGHIỆP (NETFLIX/CINEMA STANDARD) */}
           {/* ═══════════════════════════════════════════════════════════════ */}
-          {activeMainTab !== 'profile' && (
+          {activeMainTab !== 'profile' && activeMainTab !== 'watchRoom' && (
           <View
             style={[
               isLiquidGlassEnabled
