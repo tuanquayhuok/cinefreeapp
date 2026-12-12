@@ -19,7 +19,7 @@ import {
   useColorScheme,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { WebView } from 'react-native-webview';
+const NativeWebView: any = Platform.OS !== 'web' ? require('react-native-webview').WebView : null;
 import {
   Svg,
   Path as SvgPath,
@@ -5245,7 +5245,7 @@ function CinemaApp() {
                             allowFullScreen: true,
                           })
                         ) : (
-                          <WebView
+                          <NativeWebView
                             source={{ uri: trailerEmbedSrc }}
                             style={{ flex: 1, backgroundColor: '#000000' }}
                             allowsInlineMediaPlayback
@@ -5253,11 +5253,11 @@ function CinemaApp() {
                             allowsFullscreenVideo
                             javaScriptEnabled
                             domStorageEnabled
-                            onError={(syntheticEvent) => {
+                            onError={(syntheticEvent: any) => {
                               const { nativeEvent } = syntheticEvent;
                               reportDebugError('Trailer WebView', nativeEvent?.description || 'Không tải được Trailer', `URL: ${trailerEmbedSrc}`);
                             }}
-                            onHttpError={(syntheticEvent) => {
+                            onHttpError={(syntheticEvent: any) => {
                               const { nativeEvent } = syntheticEvent;
                               reportDebugError('Trailer HTTP Error', `HTTP ${nativeEvent?.statusCode}`, `URL: ${trailerEmbedSrc}`);
                             }}
@@ -8178,7 +8178,7 @@ function CinemaApp() {
                           : (previewEmbedUrl || (previewVideoUrl ? `https://player.phimapi.com/player/?url=${encodeURIComponent(previewVideoUrl)}` : 'about:blank'));
 
                         return (
-                          <WebView
+                          <NativeWebView
                             ref={nativeWebViewRef}
                             key={`native-player-${previewPlayerMode}-${previewVideoUrl}-${previewEmbedUrl}`}
                             source={isDirectHls ? { html: hlsHtml, baseUrl: 'https://cinefree.app' } : { uri: targetUri }}
@@ -8190,7 +8190,7 @@ function CinemaApp() {
                             javaScriptEnabled
                             domStorageEnabled
                             startInLoadingState
-                            onError={(syntheticEvent) => {
+                            onError={(syntheticEvent: any) => {
                               const { nativeEvent } = syntheticEvent;
                               reportDebugError(
                                 'Trình Phát Phim (WebView)',
@@ -8198,7 +8198,7 @@ function CinemaApp() {
                                 `Mode: ${previewPlayerMode}\nStream: ${previewVideoUrl || 'N/A'}\nEmbed: ${previewEmbedUrl || 'N/A'}`
                               );
                             }}
-                            onHttpError={(syntheticEvent) => {
+                            onHttpError={(syntheticEvent: any) => {
                               const { nativeEvent } = syntheticEvent;
                               reportDebugError(
                                 'Lỗi HTTP Luồng Phim',
