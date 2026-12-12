@@ -427,6 +427,7 @@ function CinemaApp() {
   };
   const [showAuthPassword, setShowAuthPassword] = useState<boolean>(false);
   const [rankingFilter, setRankingFilter] = useState<'trending' | 'rating' | 'views'>('trending');
+  const [rankingTimeframe, setRankingTimeframe] = useState<'today' | 'week' | 'month' | 'all'>('week');
   const [userProfileName, setUserProfileName] = useState<string>('Quang Tuấn VIP');
   const [userProfileUsername, setUserProfileUsername] = useState<string>('@tuan_vip');
   const [userProfileVipTier, setUserProfileVipTier] = useState<string>('VIP Kim Cương 4K');
@@ -3174,7 +3175,7 @@ function CinemaApp() {
               alignItems: 'center',
               justifyContent: 'space-between',
               paddingHorizontal: 14,
-              paddingTop: Platform.OS === 'web' ? 10 : 44,
+              paddingTop: Platform.OS === 'web' ? 10 : 6,
               paddingBottom: 8,
               backgroundColor: themePalette.surface,
               borderBottomWidth: 1,
@@ -3520,7 +3521,7 @@ function CinemaApp() {
           {/* ═══════════════════════════════════════════════════════════════ */}
           {activeMainTab === 'home' && (() => {
             const parseViewsNum = (v: any) => {
-              const n = parseFloat(String(v || '0').replace(/[^\d.]/g, ''));
+              const n = parseInt(String(v || '0').replace(/[^\d]/g, ''), 10);
               return isNaN(n) ? 0 : n;
             };
             const top10Trending = [...allCatalogMovies]
@@ -4120,21 +4121,43 @@ function CinemaApp() {
           {/* ═══════════════════════════════════════════════════════════════ */}
           {activeMainTab === 'ranking' && (() => {
             const parseViews = (v: any) => {
-              const num = parseFloat(String(v || '0').replace(/[^\d.]/g, ''));
+              const num = parseInt(String(v || '0').replace(/[^\d]/g, ''), 10);
               return isNaN(num) ? 0 : num;
             };
             const parseRating = (r: any) => {
-              const num = parseFloat(String(r || '0').replace(/[^\d.]/g, ''));
+              const num = parseFloat(String(r || '0').replace(',', '.').replace(/[^\d.]/g, ''));
               return isNaN(num) ? 0 : num;
             };
-            const rankedMovies = [...allCatalogMovies].sort((a: any, b: any) => {
+            const formatCompactViews = (v: any) => {
+              const num = parseViews(v);
+              if (num >= 1000000) return `${(num / 1000000).toFixed(2).replace(/\.00$/, '')}M`;
+              if (num >= 1000) return `${Math.round(num / 1000)}K`;
+              return String(num);
+            };
+            const timeframeLabels: Record<string, string> = {
+              today: 'Hôm Nay',
+              week: 'Tuần Này',
+              month: 'Tháng Này',
+              all: 'Mọi Thời Đại',
+            };
+            const timeframeOffset = rankingTimeframe === 'today' ? 1 : rankingTimeframe === 'month' ? 2 : rankingTimeframe === 'all' ? 3 : 0;
+            const sortedPool = [...allCatalogMovies].sort((a: any, b: any) => {
               if (rankingFilter === 'rating') return parseRating(b.rating) - parseRating(a.rating);
               if (rankingFilter === 'views') return parseViews(b.views) - parseViews(a.views);
-              return (parseRating(b.rating) * 10 + parseViews(b.views)) - (parseRating(a.rating) * 10 + parseViews(a.views));
-            }).slice(0, 15);
+              return (parseRating(b.rating) * 100000 + parseViews(b.views)) - (parseRating(a.rating) * 100000 + parseViews(a.views));
+            });
+            const rotatedPool = timeframeOffset > 0 && sortedPool.length > 6
+              ? [...sortedPool.slice(timeframeOffset), ...sortedPool.slice(0, timeframeOffset)]
+              : sortedPool;
+            const rankedMovies = rotatedPool.slice(0, 15);
             const topThree = rankedMovies.slice(0, 3);
             const restRanked = rankedMovies.slice(3);
             const medalColors = ['#FFD700', '#C0C0C0', '#CD7F32'];
+            const podiumOrder = [
+              { movie: topThree[1], rank: 2, barH: 112, accent: '#C0C0C0', label: 'HẠNG 2' },
+              { movie: topThree[0], rank: 1, barH: 148, accent: '#FFD700', label: 'TOP 1' },
+              { movie: topThree[2], rank: 3, barH: 92, accent: '#CD7F32', label: 'HẠNG 3' },
+            ].filter((p) => !!p.movie);
 
             return (
               <ScrollView
@@ -4144,19 +4167,19 @@ function CinemaApp() {
                 {/* BANNER BẢNG XẾP HẠNG */}
                 <View
                   style={{
-                    backgroundColor: '#121218',
+                    backgroundColor: themePalette.card,
                     borderRadius: 18,
                     padding: 16,
                     borderWidth: 1,
-                    borderColor: 'rgba(229, 9, 20, 0.35)',
+                    borderColor: themePalette.border,
                     marginBottom: 14,
                   }}
                 >
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
                     <View
                       style={{
-                        width: 46,
-                        height: 46,
+                        width: 44,
+                        height: 44,
                         borderRadius: 14,
                         backgroundColor: 'rgba(255, 215, 0, 0.12)',
                         borderWidth: 1,
@@ -4165,30 +4188,30 @@ function CinemaApp() {
                         alignItems: 'center',
                       }}
                     >
-                      <Svg width={24} height={24} viewBox="0 0 24 24" fill="none">
+                      <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
                         <SvgPath d="M6 9H4.5C3.12 9 2 7.88 2 6.5V5C2 4.45 2.45 4 3 4H6M18 9H19.5C20.88 9 22 7.88 22 6.5V5C22 4.45 21.55 4 21 4H18" stroke="#FFD700" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                         <SvgPath d="M6 4H18V11C18 14.31 15.31 17 12 17C8.69 17 6 14.31 6 11V4Z" stroke="#FFD700" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                         <SvgPath d="M12 17V21M8 21H16" stroke="#FFD700" strokeWidth="2" strokeLinecap="round" />
                       </Svg>
                     </View>
                     <View style={{ flex: 1 }}>
-                      <Text style={{ fontSize: 16, fontWeight: '900', color: '#FFFFFF', letterSpacing: 0.4 }}>
-                        BẢNG XẾP HẠNG PHIM
+                      <Text style={{ fontSize: 16, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', letterSpacing: 0.4 }}>
+                        BIỂU ĐỒ XẾP HẠNG PHIM
                       </Text>
-                      <Text style={{ fontSize: 11.5, color: '#9CA3AF', marginTop: 2 }}>
-                        Top {rankedMovies.length} tác phẩm nổi bật & được yêu thích nhất
+                      <Text style={{ fontSize: 11.5, color: '#8E8E93', marginTop: 2 }}>
+                        Mốc: {timeframeLabels[rankingTimeframe]} • Top {rankedMovies.length} phim nổi bật
                       </Text>
                     </View>
                   </View>
 
-                  {/* BỘ LỌC BẢNG XẾP HẠNG */}
+                  {/* BỘ LỌC TIÊU CHÍ */}
                   <View
                     style={{
                       flexDirection: 'row',
-                      backgroundColor: '#1A1A22',
+                      backgroundColor: isLight ? '#F2F2F7' : '#1A1A22',
                       borderRadius: 12,
                       padding: 4,
-                      marginTop: 14,
+                      marginTop: 12,
                       gap: 4,
                     }}
                   >
@@ -4211,7 +4234,7 @@ function CinemaApp() {
                             gap: 5,
                             paddingVertical: 8,
                             borderRadius: 9,
-                            backgroundColor: isActive ? '#E50914' : 'transparent',
+                            backgroundColor: isActive ? themePalette.accent : 'transparent',
                           }}
                         >
                           {tabItem.key === 'trending' && (
@@ -4238,115 +4261,164 @@ function CinemaApp() {
                       );
                     })}
                   </View>
+
+                  {/* MỐC THỜI GIAN */}
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, marginTop: 10 }}>
+                    {[
+                      { key: 'today', label: 'Hôm Nay' },
+                      { key: 'week', label: 'Tuần Này' },
+                      { key: 'month', label: 'Tháng Này' },
+                      { key: 'all', label: 'Tất Cả' },
+                    ].map((tf) => {
+                      const sel = rankingTimeframe === tf.key;
+                      return (
+                        <TouchableOpacity
+                          key={tf.key}
+                          activeOpacity={0.8}
+                          onPress={() => setRankingTimeframe(tf.key as any)}
+                          style={{
+                            paddingHorizontal: 12,
+                            paddingVertical: 6,
+                            borderRadius: 16,
+                            backgroundColor: sel ? themePalette.accentSoft : (isLight ? '#F2F2F7' : '#181820'),
+                            borderWidth: 1,
+                            borderColor: sel ? themePalette.accent : themePalette.border,
+                          }}
+                        >
+                          <Text style={{ fontSize: 11, fontWeight: sel ? '800' : '600', color: sel ? themePalette.accent : '#8E8E93' }}>
+                            {tf.label}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
                 </View>
 
-                {/* TOP 3 NỔI BẬT */}
-                <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#8E8E93', letterSpacing: 0.8, marginBottom: 10 }}>
-                  TOP 3 DẪN ĐẦU BẢNG XẾP HẠNG
-                </Text>
+                {/* BIỂU ĐỒ 3 CỘT TOP 1 - 2 - 3 */}
+                <View
+                  style={{
+                    backgroundColor: themePalette.card,
+                    borderRadius: 20,
+                    padding: 14,
+                    borderWidth: 1,
+                    borderColor: themePalette.border,
+                    marginBottom: 18,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
+                    <Text style={{ fontSize: 12.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', letterSpacing: 0.4 }}>
+                      BIỂU ĐỒ 3 CỘT DẪN ĐẦU
+                    </Text>
+                    <Text style={{ fontSize: 10.5, fontWeight: '800', color: themePalette.accent }}>
+                      {timeframeLabels[rankingTimeframe]}
+                    </Text>
+                  </View>
 
-                <View style={{ gap: 10, marginBottom: 18 }}>
-                  {topThree.map((movie: any, idx: number) => {
-                    const accent = medalColors[idx] || '#E50914';
-                    return (
+                  <View style={{ flexDirection: 'row', alignItems: 'flex-end', justifyContent: 'space-between', gap: 8, paddingTop: 6 }}>
+                    {podiumOrder.map((col) => (
                       <TouchableOpacity
-                        key={movie.code || idx}
+                        key={`podium-${col.rank}-${col.movie.code}`}
                         activeOpacity={0.85}
-                        onPress={() => handleWatchDirectly(movie)}
-                        style={{
-                          flexDirection: 'row',
-                          backgroundColor: '#121218',
-                          borderRadius: 16,
-                          padding: 12,
-                          borderWidth: 1.5,
-                          borderColor: idx === 0 ? 'rgba(255, 215, 0, 0.5)' : 'rgba(255, 255, 255, 0.1)',
-                          gap: 12,
-                          alignItems: 'center',
-                        }}
+                        onPress={() => handleCinemaSelectMovie(col.movie)}
+                        style={{ flex: 1, alignItems: 'center' }}
                       >
-                        {/* Thứ hạng + Poster */}
-                        <View style={{ position: 'relative' }}>
+                        {/* Crown cho Top 1 */}
+                        {col.rank === 1 && (
+                          <Svg width={20} height={20} viewBox="0 0 24 24" fill="#FFD700" style={{ marginBottom: 4 }}>
+                            <SvgPath d="M2 19H22V21H2V19ZM2 5L7 10L12 4L17 10L22 5V17H2V5Z" />
+                          </Svg>
+                        )}
+
+                        {/* Poster nhỏ gọn trên đỉnh cột */}
+                        <View
+                          style={{
+                            width: col.rank === 1 ? 76 : 64,
+                            height: col.rank === 1 ? 104 : 88,
+                            borderRadius: 12,
+                            overflow: 'hidden',
+                            borderWidth: 2,
+                            borderColor: col.accent,
+                            marginBottom: 8,
+                            backgroundColor: '#09090D',
+                          }}
+                        >
                           <Image
-                            source={{ uri: getCinemaMovieImage(movie) }}
-                            style={{ width: 76, height: 106, borderRadius: 10, backgroundColor: '#1E1E26' }}
+                            source={{ uri: getCinemaMovieImage(col.movie) }}
+                            style={{ width: '100%', height: '100%' }}
                             resizeMode="cover"
                           />
                           <View
                             style={{
                               position: 'absolute',
-                              top: -6,
-                              left: -6,
-                              width: 28,
-                              height: 28,
-                              borderRadius: 14,
-                              backgroundColor: accent,
-                              justifyContent: 'center',
-                              alignItems: 'center',
-                              borderWidth: 2,
-                              borderColor: '#070709',
+                              top: 4,
+                              left: 4,
+                              backgroundColor: col.accent,
+                              paddingHorizontal: 5,
+                              paddingVertical: 1.5,
+                              borderRadius: 5,
                             }}
                           >
-                            <Text style={{ fontSize: 12, fontWeight: '900', color: '#070709' }}>#{idx + 1}</Text>
+                            <Text style={{ fontSize: 9, fontWeight: '900', color: '#070709' }}>#{col.rank}</Text>
                           </View>
                         </View>
 
-                        {/* Thông tin phim */}
-                        <View style={{ flex: 1, justifyContent: 'space-between', gap: 6 }}>
-                          <View>
-                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-                              <Svg width={14} height={14} viewBox="0 0 24 24" fill={accent}>
-                                <SvgPath d="M2 19H22V21H2V19ZM2 5L7 10L12 4L17 10L22 5V17H2V5Z" />
-                              </Svg>
-                              <Text style={{ fontSize: 10.5, fontWeight: '900', color: accent, letterSpacing: 0.5 }}>
-                                {idx === 0 ? 'QUÁN QUÂN TUẦN' : idx === 1 ? 'Á QUÂN' : 'HẠNG 3'}
-                              </Text>
-                            </View>
-                            <Text style={{ fontSize: 15, fontWeight: '900', color: '#FFFFFF' }} numberOfLines={2}>
-                              {movie.title}
+                        {/* Tên phim */}
+                        <Text
+                          numberOfLines={2}
+                          style={{
+                            fontSize: col.rank === 1 ? 12 : 11,
+                            fontWeight: '900',
+                            color: isLight ? '#000000' : '#FFFFFF',
+                            textAlign: 'center',
+                            minHeight: 30,
+                            marginBottom: 6,
+                          }}
+                        >
+                          {col.movie.title}
+                        </Text>
+
+                        {/* Cột biểu đồ tỷ lệ chiều cao + Đánh giá + Views + Mốc */}
+                        <View
+                          style={{
+                            width: '100%',
+                            height: col.barH,
+                            borderTopLeftRadius: 14,
+                            borderTopRightRadius: 14,
+                            borderBottomLeftRadius: 8,
+                            borderBottomRightRadius: 8,
+                            backgroundColor: col.rank === 1 ? 'rgba(255, 215, 0, 0.16)' : col.rank === 2 ? 'rgba(192, 192, 192, 0.14)' : 'rgba(205, 127, 50, 0.14)',
+                            borderWidth: 1.5,
+                            borderColor: col.accent,
+                            paddingVertical: 8,
+                            paddingHorizontal: 6,
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                          }}
+                        >
+                          <View style={{ alignItems: 'center', gap: 3 }}>
+                            <Text style={{ fontSize: 12, fontWeight: '900', color: col.accent }}>
+                              ★ {col.movie.rating || '9.2'}
                             </Text>
-                            <Text style={{ fontSize: 11.5, color: '#8E8E93', marginTop: 3 }} numberOfLines={1}>
-                              {movie.year || '2025'} • {movie.duration || '120 phút'} • {movie.chapter || 'Full HD'}
+                            <Text style={{ fontSize: 10.5, fontWeight: '800', color: isLight ? '#111116' : '#FFFFFF' }}>
+                              {formatCompactViews(col.movie.views)} view
                             </Text>
                           </View>
-
-                          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 }}>
-                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                                <Svg width={13} height={13} viewBox="0 0 24 24" fill="#FFD700">
-                                  <SvgPolygon points="12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02 12,17.77 5.82,21.02 7,14.14 2,9.27 8.91,8.26" />
-                                </Svg>
-                                <Text style={{ fontSize: 12, fontWeight: '800', color: '#FFD700' }}>{movie.rating || '9.5'}</Text>
-                              </View>
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                                <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
-                                  <SvgPath d="M1 12C1 12 5 4 12 4C19 4 23 12 23 12C23 12 19 20 12 20C5 20 1 12 1 12Z" stroke="#9CA3AF" strokeWidth="2" />
-                                  <SvgCircle cx="12" cy="12" r="3" stroke="#9CA3AF" strokeWidth="2" />
-                                </Svg>
-                                <Text style={{ fontSize: 11.5, color: '#9CA3AF', fontWeight: '600' }}>{movie.views || '48.2K'}</Text>
-                              </View>
-                            </View>
-
-                            <View
-                              style={{
-                                flexDirection: 'row',
-                                alignItems: 'center',
-                                gap: 5,
-                                backgroundColor: '#E50914',
-                                paddingHorizontal: 11,
-                                paddingVertical: 6,
-                                borderRadius: 8,
-                              }}
-                            >
-                              <Svg width={12} height={12} viewBox="0 0 24 24" fill="#FFFFFF">
-                                <SvgPolygon points="5,3 19,12 5,21" />
-                              </Svg>
-                              <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#FFFFFF' }}>Xem</Text>
-                            </View>
+                          <View
+                            style={{
+                              backgroundColor: col.accent,
+                              paddingHorizontal: 7,
+                              paddingVertical: 2,
+                              borderRadius: 6,
+                            }}
+                          >
+                            <Text style={{ fontSize: 8.5, fontWeight: '900', color: '#070709' }}>
+                              {timeframeLabels[rankingTimeframe]}
+                            </Text>
                           </View>
                         </View>
                       </TouchableOpacity>
-                    );
-                  })}
+                    ))}
+                  </View>
                 </View>
 
                 {/* DANH SÁCH HẠNG 4 TRỞ ĐI */}
@@ -8059,7 +8131,7 @@ function CinemaApp() {
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 paddingHorizontal: 14,
-                paddingTop: Platform.OS === 'web' ? 44 : 52,
+                paddingTop: Platform.OS === 'web' ? 10 : 6,
                 paddingBottom: 10,
                 backgroundColor: '#08080A',
                 borderBottomWidth: 1,
@@ -8301,7 +8373,8 @@ function CinemaApp() {
                       })()}
                     </View>
 
-                    {/* ── THANH CHỨC NĂNG CHỈNH IFRAME / KHUNG HÌNH THEO Ý NGƯỜI DÙNG ── */}
+                    {/* ── THANH CHỨC NĂNG CHỈNH IFRAME (CHỈ HIỆN TRÊN WEB, ẨN TRÊN MOBILE) ── */}
+                    {Platform.OS === 'web' && (
                     <View
                       style={{
                         flexDirection: 'row',
@@ -8392,6 +8465,7 @@ function CinemaApp() {
                         </TouchableOpacity>
                       </View>
                     </View>
+                    )}
                   </View>
                 );
               })()}
