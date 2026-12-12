@@ -3049,6 +3049,25 @@ function CinemaApp() {
     } else if (ev.type === 'TYPING') {
       setWatchRoomPeerTyping(ev.user || 'Bạn bè');
       setTimeout(() => setWatchRoomPeerTyping(''), 1800);
+    } else if (ev.type === 'PEER_LEFT') {
+      const leftName = ev.user || (ev.role === 'host' ? 'Chủ Phòng' : 'Đối Phương');
+      setWatchRoomIsPlaying(false);
+      setWatchRoomHostReady(false);
+      setWatchRoomGuestReady(false);
+      if (ev.role === 'guest') {
+        setWatchRoomGuestName('');
+      }
+      setWatchRoomMessages((prev) => [
+        ...prev,
+        { id: `sys-left-${ev.ts || Date.now()}`, user: 'Hệ Thống', text: `${leftName} đã thoát phòng. Đã dừng phát & thoát chế độ xem chung!`, time: 'Vừa xong' },
+      ]);
+      triggerToast(`${leftName} đã rời phòng! Đã thoát chế độ xem chung.`, 'Đối Phương Đã Thoát', 'warning');
+      if (ev.role === 'host') {
+        try { watchRoomWsRef.current?.close(); } catch {}
+        try { watchRoomBcRef.current?.close(); } catch {}
+        setWatchRoomStep('lobby');
+        setWatchRoomCode('');
+      }
     } else if (ev.type === 'CHAT') {
       setWatchRoomPeerTyping('');
       setWatchRoomMessages((prev) => {
@@ -3391,7 +3410,37 @@ function CinemaApp() {
     setWatchRoomChatInput('');
   };
 
+  useEffect(() => {
+    if (!watchRoomIsPlaying || !watchRoomSelectedMovie) return;
+    if (!watchRoomSelectedMovie.streamUrl && !watchRoomSelectedMovie.embedUrl) {
+      fetchCinemaMovieDetail(watchRoomSelectedMovie.slug || watchRoomSelectedMovie.code || '', watchRoomSelectedMovie.title).then((detail) => {
+        if (detail?.episodes?.[0]) {
+          setWatchRoomSelectedMovie((prev: any) => prev ? ({
+            ...prev,
+            streamUrl: detail.episodes[0].m3u8 || prev.streamUrl || '',
+            embedUrl: detail.episodes[0].embed || prev.embedUrl || '',
+          }) : prev);
+        }
+      });
+    }
+  }, [watchRoomIsPlaying]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined' || watchRoomStep !== 'room' || !watchRoomCode) return;
+    const onUnload = () => {
+      const sender = userProfileName || (watchRoomRole === 'host' ? 'Chủ Phòng' : 'User 2');
+      const payload = JSON.stringify({ type: 'PEER_LEFT', role: watchRoomRole, user: sender, senderId: watchRoomClientId, ts: Date.now() });
+      try { navigator.sendBeacon(`https://ntfy.sh/cinefree_wp_${watchRoomCode}`, payload); } catch {}
+    };
+    window.addEventListener('beforeunload', onUnload);
+    return () => window.removeEventListener('beforeunload', onUnload);
+  }, [watchRoomStep, watchRoomCode, watchRoomRole, userProfileName, watchRoomClientId]);
+
   const handleLeaveWatchPartyRoom = () => {
+    if (watchRoomCode) {
+      const sender = userProfileName || (watchRoomRole === 'host' ? 'Chủ Phòng' : 'User 2');
+      publishWatchPartyEvent(watchRoomCode, { type: 'PEER_LEFT', role: watchRoomRole, user: sender });
+    }
     try { watchRoomWsRef.current?.close(); } catch {}
     try { watchRoomBcRef.current?.close(); } catch {}
     setWatchRoomIsPlaying(false);
@@ -7376,30 +7425,29 @@ function CinemaApp() {
               <View style={{ width: '100%', aspectRatio: 16 / 9, maxHeight: 250, backgroundColor: '#050507', position: 'relative', borderBottomWidth: 1, borderBottomColor: themePalette.border }}>
                 {watchRoomIsPlaying ? (
                   (() => {
-                    const stream = watchRoomSelectedMovie?.streamUrl || '';
+                    const stream = watchRoomSelectedMovie?.streamUrl || watchRoomSelectedMovie?.hlsUrl || '';
                     const embed = watchRoomSelectedMovie?.embedUrl || (stream ? `https://player.phimapi.com/player/?url=${encodeURIComponent(stream)}` : '');
                     const isHls = !!stream && stream.includes('.m3u8');
                     const hlsSrc = stream.replace(/"/g, '&quot;');
                     const lockedHtmlBody = `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;user-select:none;}video{width:100%;height:100%;object-fit:contain;pointer-events:none;}</style><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script></head><body><video id="v" autoplay playsinline webkit-playsinline></video><script>(function(){var s="${hlsSrc}";var v=document.getElementById('v');var lastT=0;function start(){v.play().catch(function(){v.muted=true;v.play().catch(function(){});});}v.addEventListener('pause',function(){start();});v.addEventListener('seeking',function(){if(Math.abs(v.currentTime-lastT)>2){v.currentTime=lastT;}});setInterval(function(){if(!v.paused){lastT=v.currentTime;}},400);if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=s;start();}else if(window.Hls&&Hls.isSupported()){var h=new Hls();h.loadSource(s);h.attachMedia(v);h.on(Hls.Events.MANIFEST_PARSED,function(){start();});}else{v.src=s;start();}})();</script></body></html>`;
+                    const webPlayerUrl = embed
+                      ? (embed.includes('?') ? `${embed}&autoplay=1` : `${embed}?autoplay=1`)
+                      : 'about:blank';
+
                     return (
-                      <View style={{ flex: 1, position: 'relative' }} pointerEvents="none">
+                      <View style={{ flex: 1, position: 'relative', backgroundColor: '#000000' }}>
                         {Platform.OS === 'web' ? (
-                          isHls ? (
-                            React.createElement('iframe', {
-                              srcDoc: lockedHtmlBody,
-                              style: { width: '100%', height: '100%', border: 'none', backgroundColor: '#000', pointerEvents: 'none' },
-                              allow: 'autoplay; encrypted-media; fullscreen',
-                            })
-                          ) : (
-                            React.createElement('iframe', {
-                              src: embed || 'about:blank',
-                              style: { width: '100%', height: '100%', border: 'none', backgroundColor: '#000', pointerEvents: 'none' },
-                              allow: 'autoplay; encrypted-media; fullscreen',
-                            })
-                          )
+                          React.createElement('iframe', {
+                            key: `wp-web-${watchRoomSelectedMovie?.code}-${webPlayerUrl}`,
+                            src: webPlayerUrl,
+                            style: { width: '100%', height: '100%', border: 'none', backgroundColor: '#000', display: 'block' },
+                            allow: 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen',
+                            allowFullScreen: true,
+                          })
                         ) : (
                           <NativeWebView
-                            source={isHls ? { html: lockedHtmlBody, baseUrl: 'https://cinefree.app' } : { uri: embed || 'about:blank' }}
+                            key={`wp-native-${watchRoomSelectedMovie?.code}-${stream}`}
+                            source={isHls ? { html: lockedHtmlBody, baseUrl: 'https://cinefree.app' } : { uri: webPlayerUrl }}
                             style={{ flex: 1, backgroundColor: '#000' }}
                             allowsInlineMediaPlayback
                             mediaPlaybackRequiresUserAction={false}
@@ -7407,7 +7455,12 @@ function CinemaApp() {
                             domStorageEnabled
                           />
                         )}
-                        <View style={{ position: 'absolute', top: 10, left: 10, flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'rgba(220, 38, 38, 0.88)', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8 }}>
+                        {/* Lớp khóa cảm ứng/chuột để cả 2 không tua hoặc tạm dừng phim */}
+                        <View
+                          pointerEvents="box-only"
+                          style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, zIndex: 5 }}
+                        />
+                        <View style={{ position: 'absolute', top: 10, left: 10, zIndex: 10, flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'rgba(220, 38, 38, 0.88)', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8 }}>
                           <Svg width={10} height={10} viewBox="0 0 24 24" fill="#FFFFFF">
                             <SvgCircle cx="12" cy="12" r="8" />
                           </Svg>
