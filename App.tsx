@@ -248,6 +248,9 @@ function CinemaApp() {
   }>>([]);
   const watchRoomWsRef = useRef<WebSocket | null>(null);
   const watchRoomBcRef = useRef<any>(null);
+  const watchRoomWebViewRef = useRef<any>(null);
+  const [watchRoomMuted, setWatchRoomMuted] = useState<boolean>(true);
+  const [watchRoomForceEmbed, setWatchRoomForceEmbed] = useState<boolean>(false);
   const watchRoomClientId = useRef<string>(`u_${Math.random().toString(36).slice(2, 9)}`).current;
   const [librarySubTab, setLibrarySubTab] = useState<'scraper' | 'watchLater' | 'history' | 'favorites'>('watchLater');
   const [watchLaterMovies, setWatchLaterMovies] = useState<Array<any>>([]);
@@ -3409,6 +3412,64 @@ function CinemaApp() {
     publishWatchPartyEvent(watchRoomCode, { type: 'CHAT', msgId, user: sender, text: txt, time: 'Vừa xong' });
     setWatchRoomChatInput('');
   };
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof document === 'undefined' || !watchRoomIsPlaying) return;
+    const stream = watchRoomSelectedMovie?.streamUrl || watchRoomSelectedMovie?.hlsUrl || '';
+    if (!stream || !stream.includes('.m3u8') || watchRoomForceEmbed) return;
+    let hlsInstance: any = null;
+    let cancelled = false;
+    const setupHls = () => {
+      if (cancelled) return;
+      const videoEl = document.getElementById('cinefree-wp-video') as HTMLVideoElement | null;
+      if (!videoEl) return;
+      videoEl.muted = watchRoomMuted;
+      const tryPlay = () => {
+        videoEl.play().catch(() => {
+          videoEl.muted = true;
+          setWatchRoomMuted(true);
+          videoEl.play().catch(() => {});
+        });
+      };
+      if ((window as any).Hls && (window as any).Hls.isSupported()) {
+        const HlsCtor = (window as any).Hls;
+        hlsInstance = new HlsCtor({ enableWorker: true });
+        hlsInstance.loadSource(stream);
+        hlsInstance.attachMedia(videoEl);
+        hlsInstance.on(HlsCtor.Events.MANIFEST_PARSED, () => tryPlay());
+        hlsInstance.on(HlsCtor.Events.ERROR, (_ev: any, data: any) => {
+          if (data?.fatal) setWatchRoomForceEmbed(true);
+        });
+      } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+        videoEl.src = stream;
+        tryPlay();
+      } else {
+        setWatchRoomForceEmbed(true);
+      }
+    };
+    if ((window as any).Hls) {
+      setTimeout(setupHls, 60);
+    } else {
+      const s = document.createElement('script');
+      s.src = 'https://cdn.jsdelivr.net/npm/hls.js@latest';
+      s.onload = () => setTimeout(setupHls, 60);
+      s.onerror = () => setWatchRoomForceEmbed(true);
+      document.head.appendChild(s);
+    }
+    return () => {
+      cancelled = true;
+      try { hlsInstance?.destroy(); } catch {}
+    };
+  }, [watchRoomIsPlaying, watchRoomSelectedMovie?.streamUrl, watchRoomSelectedMovie?.hlsUrl, watchRoomForceEmbed]);
+
+  useEffect(() => {
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      const v = document.getElementById('cinefree-wp-video') as HTMLVideoElement | null;
+      if (v) v.muted = watchRoomMuted;
+    } else if (watchRoomWebViewRef.current) {
+      watchRoomWebViewRef.current.injectJavaScript(`var v=document.getElementById('v');if(v){v.muted=${watchRoomMuted ? 'true' : 'false'};}true;`);
+    }
+  }, [watchRoomMuted]);
 
   useEffect(() => {
     if (!watchRoomIsPlaying || !watchRoomSelectedMovie) return;
@@ -7429,23 +7490,35 @@ function CinemaApp() {
                     const embed = watchRoomSelectedMovie?.embedUrl || (stream ? `https://player.phimapi.com/player/?url=${encodeURIComponent(stream)}` : '');
                     const isHls = !!stream && stream.includes('.m3u8');
                     const hlsSrc = stream.replace(/"/g, '&quot;');
-                    const lockedHtmlBody = `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;user-select:none;}video{width:100%;height:100%;object-fit:contain;pointer-events:none;}</style><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script></head><body><video id="v" autoplay playsinline webkit-playsinline></video><script>(function(){var s="${hlsSrc}";var v=document.getElementById('v');var lastT=0;function start(){v.play().catch(function(){v.muted=true;v.play().catch(function(){});});}v.addEventListener('pause',function(){start();});v.addEventListener('seeking',function(){if(Math.abs(v.currentTime-lastT)>2){v.currentTime=lastT;}});setInterval(function(){if(!v.paused){lastT=v.currentTime;}},400);if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=s;start();}else if(window.Hls&&Hls.isSupported()){var h=new Hls();h.loadSource(s);h.attachMedia(v);h.on(Hls.Events.MANIFEST_PARSED,function(){start();});}else{v.src=s;start();}})();</script></body></html>`;
+                    const lockedHtmlBody = `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;user-select:none;}video{width:100%;height:100%;object-fit:contain;pointer-events:none;}</style><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script></head><body><video id="v" autoplay muted playsinline webkit-playsinline></video><script>(function(){var s="${hlsSrc}";var v=document.getElementById('v');var lastT=0;function start(){v.play().catch(function(){v.muted=true;v.play().catch(function(){});});}v.addEventListener('pause',function(){start();});v.addEventListener('seeking',function(){if(Math.abs(v.currentTime-lastT)>2){v.currentTime=lastT;}});setInterval(function(){if(!v.paused){lastT=v.currentTime;}},400);if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=s;start();}else if(window.Hls&&Hls.isSupported()){var h=new Hls();h.loadSource(s);h.attachMedia(v);h.on(Hls.Events.MANIFEST_PARSED,function(){start();});}else{v.src=s;start();}})();</script></body></html>`;
                     const webPlayerUrl = embed
-                      ? (embed.includes('?') ? `${embed}&autoplay=1` : `${embed}?autoplay=1`)
+                      ? (embed.includes('?') ? `${embed}&autoplay=1&muted=1` : `${embed}?autoplay=1&muted=1`)
                       : 'about:blank';
 
                     return (
                       <View style={{ flex: 1, position: 'relative', backgroundColor: '#000000' }}>
                         {Platform.OS === 'web' ? (
-                          React.createElement('iframe', {
-                            key: `wp-web-${watchRoomSelectedMovie?.code}-${webPlayerUrl}`,
-                            src: webPlayerUrl,
-                            style: { width: '100%', height: '100%', border: 'none', backgroundColor: '#000', display: 'block' },
-                            allow: 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen',
-                            allowFullScreen: true,
-                          })
+                          isHls && !watchRoomForceEmbed ? (
+                            React.createElement('video', {
+                              id: 'cinefree-wp-video',
+                              key: `wp-vid-${watchRoomSelectedMovie?.code}-${stream}`,
+                              autoPlay: true,
+                              playsInline: true,
+                              muted: watchRoomMuted,
+                              style: { width: '100%', height: '100%', objectFit: 'contain', backgroundColor: '#000', display: 'block', pointerEvents: 'none' },
+                            })
+                          ) : (
+                            React.createElement('iframe', {
+                              key: `wp-web-${watchRoomSelectedMovie?.code}-${webPlayerUrl}`,
+                              src: webPlayerUrl,
+                              style: { width: '100%', height: '100%', border: 'none', backgroundColor: '#000', display: 'block' },
+                              allow: 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen',
+                              allowFullScreen: true,
+                            })
+                          )
                         ) : (
                           <NativeWebView
+                            ref={watchRoomWebViewRef}
                             key={`wp-native-${watchRoomSelectedMovie?.code}-${stream}`}
                             source={isHls ? { html: lockedHtmlBody, baseUrl: 'https://cinefree.app' } : { uri: webPlayerUrl }}
                             style={{ flex: 1, backgroundColor: '#000' }}
@@ -7455,11 +7528,13 @@ function CinemaApp() {
                             domStorageEnabled
                           />
                         )}
-                        {/* Lớp khóa cảm ứng/chuột để cả 2 không tua hoặc tạm dừng phim */}
-                        <View
-                          pointerEvents="box-only"
-                          style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, zIndex: 5 }}
-                        />
+                        {/* Lớp khóa tua/pause khi phát HLS trực tiếp */}
+                        {(!watchRoomForceEmbed || Platform.OS !== 'web') && (
+                          <View
+                            pointerEvents="box-only"
+                            style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, zIndex: 5 }}
+                          />
+                        )}
                         <View style={{ position: 'absolute', top: 10, left: 10, zIndex: 10, flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'rgba(220, 38, 38, 0.88)', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8 }}>
                           <Svg width={10} height={10} viewBox="0 0 24 24" fill="#FFFFFF">
                             <SvgCircle cx="12" cy="12" r="8" />
@@ -7468,6 +7543,39 @@ function CinemaApp() {
                             LIVE ĐỒNG BỘ • ĐÃ KHÓA TUA/PAUSE
                           </Text>
                         </View>
+
+                        {/* Nút Bật / Tắt Âm Thanh SVG */}
+                        <TouchableOpacity
+                          activeOpacity={0.85}
+                          onPress={() => setWatchRoomMuted(!watchRoomMuted)}
+                          style={{
+                            position: 'absolute',
+                            bottom: 10,
+                            right: 10,
+                            zIndex: 12,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 5,
+                            backgroundColor: watchRoomMuted ? themePalette.accent : 'rgba(0,0,0,0.75)',
+                            borderWidth: 1,
+                            borderColor: 'rgba(255,255,255,0.28)',
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                            borderRadius: 16,
+                          }}
+                        >
+                          <Svg width={14} height={14} viewBox="0 0 24 24" fill="none">
+                            <SvgPath d="M11 5L6 9H2V15H6L11 19V5Z" fill="#FFFFFF" />
+                            {watchRoomMuted ? (
+                              <SvgPath d="M23 9L17 15M17 9L23 15" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" />
+                            ) : (
+                              <SvgPath d="M15.5 8.5C16.8 9.8 16.8 14.2 15.5 15.5M18.5 5.5C21.2 8.2 21.2 15.8 18.5 18.5" stroke="#FFFFFF" strokeWidth="2" strokeLinecap="round" />
+                            )}
+                          </Svg>
+                          <Text style={{ fontSize: 10.5, fontWeight: '900', color: '#FFFFFF' }}>
+                            {watchRoomMuted ? 'Bật Âm Thanh' : 'Đang Bật Tiếng'}
+                          </Text>
+                        </TouchableOpacity>
                       </View>
                     );
                   })()
