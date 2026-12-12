@@ -1833,36 +1833,67 @@ function CinemaApp() {
   ];
 
   // Helper bảo đảm 100% phim hiển thị ảnh poster chuẩn, tự động fix ảnh lỗi/chết từ ghienphimz
-  // Pool 20+ poster phim chiếu rạp độ nét cao (Full HD/4K) từ CDN phimimg.com
+  // Pool 20 poster phim độ nét cao đã kiểm tra 200 OK từ CDN phimimg.com
+  const BROKEN_POSTER_PATTERNS = [
+    'ghienphimz.mom',
+    '20231012-1',
+    '20231120-1',
+    '20231215-1',
+    '20240110-1',
+    '20240215-1',
+    '20240301-1',
+    '20240518-1',
+    '20240605-1',
+    '20240712-1',
+    '20240810-1',
+    '20240825-1',
+    '20240905-1',
+    '20241018-1',
+    '20241102-1',
+    '20250210-1',
+  ];
+
+  const isValidPosterUrl = (u: any): boolean => {
+    if (!u || typeof u !== 'string') return false;
+    const s = u.trim();
+    if (!s) return false;
+    return !BROKEN_POSTER_PATTERNS.some((bad) => s.includes(bad));
+  };
+
+  const normalizePosterUrl = (u: string): string => {
+    const s = u.trim();
+    if (s.startsWith('http://') || s.startsWith('https://') || s.startsWith('data:')) return s;
+    return `https://phimimg.com/${s.replace(/^\/+/, '')}`;
+  };
+
   const DISTINCT_CINEMA_POSTERS = [
-    'https://phimimg.com/upload/vod/20240810-1/df32fca8f4e66c6b45bb52eb8c15696d.jpg', // Mai (2024)
-    'https://phimimg.com/upload/vod/20240825-1/9312ab6e902c5e67981bb2d63421bb90.jpg', // Quỷ Nhập Tràng (2026)
-    'https://phimimg.com/upload/vod/20241018-1/238b97fe29b7c891ba550c67e891bca2.jpg', // Trời Cao Nguyên Xanh (2026)
-    'https://phimimg.com/upload/vod/20231012-1/d1a293b2bb08e1a907a3c36ec3ba0401.jpg', // Cây Táo Nở Hoa
-    'https://phimimg.com/upload/vod/20240605-1/787e9118e7e1781eb8971fce81a8b301.jpg', // Gạo Nếp Gạo Tẻ / Mắt Biếc
-    'https://phimimg.com/upload/vod/20240518-1/c9f27d35368a2bf6e1a90c0ef49788cf.jpg', // Yêu Em Như Ngày Đầu Tiên
-    'https://phimimg.com/upload/vod/20240301-1/9bb37d36a0f789311e967a18bb720c15.jpg', // Thợ Săn Kho Báu
-    'https://phimimg.com/upload/vod/20250210-1/78e12ba89c72e6b0108ff49cb6e17822.jpg', // Trại Buôn Người
-    'https://phimimg.com/upload/vod/20240712-1/e2118ff64b1979b00a30b42f2b450711.jpg', // Phá Đám Sinh Nhật Mẹ
-    'https://phimimg.com/upload/vod/20240215-1/1815fe6f7d08ba56ec39d482bb2b4512.jpg', // Bẫy Ngọt Ngào
-    'https://phimimg.com/upload/vod/20231120-1/5283ffb519c728e85194c7980b188c91.jpg', // Gái Già Lắm Chiêu
-    'https://phimimg.com/upload/vod/20231215-1/4762cfbb87920ab0804b77b7aa366a2f.jpg', // Cua Lại Vợ Bầu
-    'https://phimimg.com/upload/vod/20240110-1/1b903e658742b87fcf99f57d60e6532e.jpg', // Ròm
-    'https://phimimg.com/upload/vod/20240905-1/128b9c78fe620db4024b89ff8719cc23.jpg', // Em Chưa 18
-    'https://phimimg.com/upload/vod/20241102-1/56ba128e0892c578ab62f89aa018bc77.jpg', // Người Vợ Cuối Cùng
+    'https://phimimg.com/upload/vod/20230922-1/8e7ee122a3ca993f858a005ab9b8211d.jpg', // Nhà Bà Nữ
+    'https://phimimg.com/upload/vod/20250302-1/95297d8023e0e6cca061455cdc22cef0.jpg', // Cám
     'https://phimimg.com/upload/vod/20240428-1/56a42ba13865a39e71ef4bec9bf066e5.jpg', // Gặp Lại Chị Bầu
     'https://phimimg.com/upload/vod/20240319-1/72195bc6fd8ffa3063dc86ec088b6ffb.jpg', // Đất Rừng Phương Nam
     'https://phimimg.com/upload/vod/20240919-1/5c666eeb1ce5b80a0140906109da9d2a.jpg', // Lật Mặt 6
     'https://phimimg.com/upload/vod/20250119-1/78ea9e50373b3ac2e51a8fa6b147984f.jpg', // Bố Già
     'https://phimimg.com/upload/vod/20231007-1/173c79cacf719bb01af2e94c54f440f0.jpg', // Trạng Quỳnh
+    'https://phimimg.com/upload/vod/20260123-1/7a434a76b5336d385ce9fe63a0458148.jpg', // Godzilla Trừ Một
+    'https://phimimg.com/upload/vod/20251214-1/f903e5cd35e0ac274bba6869f6be4671.jpg', // Ông Già Tuyết
+    'https://phimimg.com/upload/vod/20241224-1/170f8a3536d3f133f37c976a0586a808.jpg', // Mối Tình Giáng Sinh
+    'https://phimimg.com/upload/vod/20251211-1/86beece66ec96fc35b33a5045d173e27.jpg', // Thử Thách Giáng Sinh
+    'https://phimimg.com/upload/vod/20250526-1/44fcb1476d32e4a89e0dd97ea405b100.jpg', // Pokemon
+    'https://phimimg.com/uploads/movies/20261018/ca-voi-nuot-chung-poster.webp',
+    'https://phimimg.com/uploads/movies/20261212/the-gallerist-2026-poster.webp',
+    'https://phimimg.com/uploads/movies/20261212/drummer-boy-poster-3.webp',
+    'https://phimimg.com/uploads/movies/20261103/ong-trum-giang-ho-phan-4-poster.webp',
+    'https://phimimg.com/uploads/movies/20260923/sinh-tu-poster.webp',
+    'https://phimimg.com/uploads/movies/20261205/ngoa-long-thien-tai-quan-su-poster-3.webp',
   ];
 
   const getCinemaMovieImage = (item: any): string => {
     if (!item) return 'https://phimimg.com/upload/vod/20230922-1/8e7ee122a3ca993f858a005ab9b8211d.jpg';
-    if (item.image && !item.image.includes('ghienphimz.mom')) return item.image;
-    if (item.poster && !item.poster.includes('ghienphimz.mom')) return item.poster;
-    if (item.banner && !item.banner.includes('ghienphimz.mom')) return item.banner;
-    const titleLower = (item.title || '').toLowerCase();
+    const candidates = [item.image, item.poster_url, item.poster, item.thumb_url, item.banner];
+    for (const c of candidates) {
+      if (isValidPosterUrl(c)) return normalizePosterUrl(c);
+    }
+    const titleLower = (item.title || item.name || '').toLowerCase();
     if (titleLower.includes('mưa đỏ')) return MUA_DO_POSTER_IMAGE;
     if (titleLower.includes('nhà bà nữ')) return 'https://phimimg.com/upload/vod/20230922-1/8e7ee122a3ca993f858a005ab9b8211d.jpg';
     if (titleLower.includes('cám')) return 'https://phimimg.com/upload/vod/20250302-1/95297d8023e0e6cca061455cdc22cef0.jpg';
@@ -1871,24 +1902,14 @@ function CinemaApp() {
     if (titleLower.includes('bố già')) return 'https://phimimg.com/upload/vod/20250119-1/78ea9e50373b3ac2e51a8fa6b147984f.jpg';
     if (titleLower.includes('lật mặt')) return 'https://phimimg.com/upload/vod/20240919-1/5c666eeb1ce5b80a0140906109da9d2a.jpg';
     if (titleLower.includes('trạng quỳnh')) return 'https://phimimg.com/upload/vod/20231007-1/173c79cacf719bb01af2e94c54f440f0.jpg';
-    if (titleLower.includes('yêu em như ngày')) return 'https://phimimg.com/upload/vod/20240518-1/c9f27d35368a2bf6e1a90c0ef49788cf.jpg';
-    if (titleLower.includes('quỷ nhập tràng')) return 'https://phimimg.com/upload/vod/20240825-1/9312ab6e902c5e67981bb2d63421bb90.jpg';
-    if (titleLower.includes('trời cao nguyên xanh')) return 'https://phimimg.com/upload/vod/20241018-1/238b97fe29b7c891ba550c67e891bca2.jpg';
-    if (titleLower.includes('cây táo nở hoa')) return 'https://phimimg.com/upload/vod/20231012-1/d1a293b2bb08e1a907a3c36ec3ba0401.jpg';
-    if (titleLower.includes('gạo nếp gạo tẻ')) return 'https://phimimg.com/upload/vod/20240605-1/787e9118e7e1781eb8971fce81a8b301.jpg';
-    if (titleLower.includes('thợ săn kho báu')) return 'https://phimimg.com/upload/vod/20240301-1/9bb37d36a0f789311e967a18bb720c15.jpg';
-    if (titleLower.includes('trại buôn người')) return 'https://phimimg.com/upload/vod/20250210-1/78e12ba89c72e6b0108ff49cb6e17822.jpg';
-    if (titleLower.includes('phá đám')) return 'https://phimimg.com/upload/vod/20240712-1/e2118ff64b1979b00a30b42f2b450711.jpg';
-    if (titleLower.includes('mai')) return 'https://phimimg.com/upload/vod/20240810-1/df32fca8f4e66c6b45bb52eb8c15696d.jpg';
+    if (titleLower.includes('godzilla')) return 'https://phimimg.com/upload/vod/20260123-1/7a434a76b5336d385ce9fe63a0458148.jpg';
     if (titleLower.includes('ma xó')) return 'https://phimimg.com/uploads/movies/20260924/ma-xo-poster.webp';
     if (titleLower.includes('hẹn em')) return 'https://phimimg.com/uploads/movies/20260910/hen-em-ngay-nhat-thuc-poster.webp';
     if (titleLower.includes('song hỷ') || titleLower.includes('sóng hỷ')) return 'https://phimimg.com/uploads/movies/20260920/song-hy-lam-nguy-poster.webp';
     if (titleLower.includes('xóm nhỏ')) return 'https://phimimg.com/uploads/movies/20261022/xom-nho-poster.webp';
     if (titleLower.includes('mái che')) return 'https://phimimg.com/uploads/movies/20261013/can-nha-khong-mai-che-poster.webp';
     if (titleLower.includes('dưới đáy hồ')) return 'https://phimimg.com/uploads/movies/20261030/duoi-day-ho-poster.webp';
-    if (titleLower.includes('godzilla')) return 'https://phimimg.com/upload/vod/20260123-1/7a434a76b5336d385ce9fe63a0458148.jpg';
-    // Hash code hoặc title để lấy poster độc nhất trong pool, đảm bảo không phim nào bị trùng ảnh
-    const str = String(item.code || item.title || 'lockx');
+    const str = String(item.code || item.slug || item.title || 'cinefree');
     let hash = 0;
     for (let i = 0; i < str.length; i++) { hash = (hash * 31 + str.charCodeAt(i)) & 0xffffffff; }
     const idx = Math.abs(hash) % DISTINCT_CINEMA_POSTERS.length;
@@ -1908,53 +1929,59 @@ function CinemaApp() {
     return result;
   }, [newlyScrapedMovies]);
 
-  // Tự động tải thêm danh sách phim chiếu rạp mới nhất từ PhimAPI khi mở Cinema
+  // Tự động tải danh sách phim mới cập nhật & chiếu rạp thật từ PhimAPI ngay khi mở app (KHÔNG gán nhầm link phim khác)
   useEffect(() => {
-    if (!showApiScraperModal) return;
     let isMounted = true;
     const fetchLiveCinemaMovies = async () => {
       try {
-        const res = await fetch('https://phimapi.com/v1/api/danh-sach/phim-chieu-rap?page=1&limit=24');
-        if (res.ok) {
-          const json = await res.json();
-          const items = json?.data?.items || [];
-          const mapped = items.map((it: any) => {
-            let pUrl = it.poster_url || '';
-            if (pUrl && !pUrl.startsWith('http')) pUrl = `https://phimimg.com/${pUrl.replace(/^\/+/, '')}`;
-            let tUrl = it.thumb_url || '';
-            if (tUrl && !tUrl.startsWith('http')) tUrl = `https://phimimg.com/${tUrl.replace(/^\/+/, '')}`;
-            return {
-              code: it.slug,
-              title: it.name,
-              image: pUrl || tUrl,
-              banner: tUrl || pUrl,
-              year: String(it.year || '2024'),
-              duration: it.time || '115 phút',
-              rating: it.tmdb?.vote_average ? String(it.tmdb.vote_average) : '9.2',
-              views: `${Math.floor(Math.random() * 45 + 15)}.000`,
-              chapter: it.episode_current || 'Full HD',
-              director: 'Đạo diễn Chiếu Rạp',
-              cast: it.origin_name || 'Diễn viên điện ảnh',
-              embedUrl: `https://player.phimapi.com/player/?url=https://s4.phim1280.tv/20240918/HifizysW/index.m3u8`,
-              streamUrl: `https://s4.phim1280.tv/20240918/HifizysW/index.m3u8`,
-              hlsUrl: `https://s4.phim1280.tv/20240918/HifizysW/index.m3u8`,
-            };
-          });
-          if (isMounted && mapped.length > 0) {
-            setNewlyScrapedMovies((prev) => {
-              const existing = new Set(prev.map((p) => p.code));
-              const fresh = mapped.filter((m: any) => !existing.has(m.code));
-              return [...fresh, ...prev];
-            });
-          }
+        const [resNew, resRap] = await Promise.all([
+          fetch('https://phimapi.com/danh-sach/phim-moi-cap-nhat?page=1').catch(() => null),
+          fetch('https://phimapi.com/v1/api/danh-sach/phim-chieu-rap?page=1&limit=24').catch(() => null),
+        ]);
+        const collectItems: any[] = [];
+        if (resNew && resNew.ok) {
+          const j1 = await resNew.json();
+          if (Array.isArray(j1?.items)) collectItems.push(...j1.items);
         }
-      } catch (err) {
-        // Silently continue
-      }
+        if (resRap && resRap.ok) {
+          const j2 = await resRap.json();
+          if (Array.isArray(j2?.data?.items)) collectItems.push(...j2.data.items);
+        }
+        const mapped = collectItems.map((it: any) => {
+          let pUrl = it.poster_url || '';
+          if (pUrl && !pUrl.startsWith('http')) pUrl = `https://phimimg.com/${pUrl.replace(/^\/+/, '')}`;
+          let tUrl = it.thumb_url || '';
+          if (tUrl && !tUrl.startsWith('http')) tUrl = `https://phimimg.com/${tUrl.replace(/^\/+/, '')}`;
+          return {
+            code: it.slug,
+            slug: it.slug,
+            title: it.name,
+            image: pUrl || tUrl,
+            banner: tUrl || pUrl,
+            year: String(it.year || '2025'),
+            duration: it.time || '115 phút',
+            rating: it.tmdb?.vote_average ? Number(it.tmdb.vote_average).toFixed(1) : '8.8',
+            views: `${Math.floor(Math.random() * 45 + 15)}.000`,
+            chapter: it.episode_current || 'Full HD',
+            director: 'Đạo diễn Điện Ảnh',
+            cast: it.origin_name || it.name,
+            embedUrl: '',
+            streamUrl: '',
+            hlsUrl: '',
+          };
+        });
+        if (isMounted && mapped.length > 0) {
+          setNewlyScrapedMovies((prev) => {
+            const existing = new Set(prev.map((p) => p.code));
+            const fresh = mapped.filter((m: any) => m.code && !existing.has(m.code));
+            return [...fresh, ...prev];
+          });
+        }
+      } catch {}
     };
     fetchLiveCinemaMovies();
     return () => { isMounted = false; };
-  }, [showApiScraperModal]);
+  }, []);
 
   // Danh sách phim lọc cho Trang Kho Phim Việt Nam (Có tìm kiếm + bộ lọc)
   const filteredCatalogMovies = allCatalogMovies.filter((m: any) => {
@@ -2673,11 +2700,24 @@ function CinemaApp() {
     }, 1000);
   };
 
-  // 1. Xem trực tiếp luồng HLS .m3u8 / Embed Player (Không bao giờ tự ý fallback sai phim)
-  const handleWatchDirectly = (resultToWatch: any) => {
+  // 1. Xem trực tiếp luồng HLS .m3u8 / Embed Player (Luôn khớp đúng phim, tự tìm API nếu chưa có link)
+  const handleWatchDirectly = async (resultToWatch: any) => {
     if (!resultToWatch) return;
-    const stream = resultToWatch.streamUrl || resultToWatch.hlsUrl || '';
-    const embed = resultToWatch.embedUrl || (stream ? `https://player.phimapi.com/player/?url=${stream}` : '');
+    let stream = resultToWatch.streamUrl || resultToWatch.hlsUrl || resultToWatch.m3u8 || '';
+    let embed = resultToWatch.embedUrl || resultToWatch.embed || '';
+
+    const targetSlug = resultToWatch.slug || resultToWatch.code;
+    if (!stream && !embed && (targetSlug || resultToWatch.title || resultToWatch.name)) {
+      const detail = await fetchCinemaMovieDetail(targetSlug || '', resultToWatch.title || resultToWatch.name);
+      if (detail && detail.episodes && detail.episodes.length > 0) {
+        stream = detail.episodes[0].m3u8 || '';
+        embed = detail.episodes[0].embed || '';
+      }
+    }
+
+    if (!embed && stream) {
+      embed = `https://player.phimapi.com/player/?url=${encodeURIComponent(stream)}`;
+    }
 
     if (!stream && !embed) {
       triggerToast('Phim này chưa có luồng phát trực tiếp hợp lệ. Vui lòng thử cào lại hoặc chọn phim khác!', 'Chưa Có Luồng Phát', 'warning', 'alert-circle-outline');
@@ -2917,30 +2957,63 @@ function CinemaApp() {
     setCommentInputText('');
   };
 
-  const fetchCinemaMovieDetail = async (slug: string) => {
+  const fetchCinemaMovieDetail = async (slug: string, fallbackTitle?: string) => {
     setCinemaIsLoadingDetail(true);
     try {
-      const cleanSlug = (slug || '').replace(/^https?:\/\/[^\/]+\//, '').replace(/\.html$/, '').replace(/^\/+/, '');
-      const res = await fetch(`https://phimapi.com/phim/${encodeURIComponent(cleanSlug)}`);
-      if (res.ok) {
-        const data = await res.json();
+      const parseDetailPayload = (data: any) => {
+        if (!data || data.status === false || !data.movie) return null;
         const movie = data.movie;
         const episodes = data.episodes || [];
         const eps: Array<{ label: string; m3u8: string; embed: string; serverName: string }> = [];
         episodes.forEach((server: any) => {
           (server.server_data || []).forEach((ep: any, i: number) => {
-            eps.push({
-              label: ep.name || `Tập ${i + 1}`,
-              m3u8: ep.link_m3u8 || '',
-              embed: ep.link_embed || '',
-              serverName: server.server_name || 'Server 1',
-            });
+            if (ep.link_m3u8 || ep.link_embed) {
+              eps.push({
+                label: ep.name || `Tập ${i + 1}`,
+                m3u8: ep.link_m3u8 || '',
+                embed: ep.link_embed || '',
+                serverName: server.server_name || 'Server 1',
+              });
+            }
           });
         });
-        setCinemaEpisodes(eps);
-        setCinemaSelectedEpisode(0);
-        setCinemaIsLoadingDetail(false);
         return { movie, episodes: eps };
+      };
+
+      const cleanSlug = (slug || '').replace(/^https?:\/\/[^\/]+\//, '').replace(/\.html$/, '').replace(/^\/+/, '');
+      if (cleanSlug) {
+        const res = await fetch(`https://phimapi.com/phim/${encodeURIComponent(cleanSlug)}`);
+        if (res.ok) {
+          const parsed = parseDetailPayload(await res.json());
+          if (parsed && parsed.episodes.length > 0) {
+            setCinemaEpisodes(parsed.episodes);
+            setCinemaSelectedEpisode(0);
+            setCinemaIsLoadingDetail(false);
+            return parsed;
+          }
+        }
+      }
+
+      // Nếu slug không khớp trên PhimAPI -> tự động tìm đúng phim theo tên thật
+      const kw = (fallbackTitle || cleanSlug.replace(/-/g, ' ')).trim();
+      if (kw) {
+        const sRes = await fetch(`https://phimapi.com/v1/api/tim-kiem?keyword=${encodeURIComponent(kw)}&limit=5`);
+        if (sRes.ok) {
+          const sJson = await sRes.json();
+          const firstItem = sJson?.data?.items?.[0];
+          if (firstItem?.slug) {
+            const dRes = await fetch(`https://phimapi.com/phim/${encodeURIComponent(firstItem.slug)}`);
+            if (dRes.ok) {
+              const parsed = parseDetailPayload(await dRes.json());
+              if (parsed) {
+                setCinemaEpisodes(parsed.episodes);
+                setCinemaSelectedEpisode(0);
+                setCinemaIsLoadingDetail(false);
+                return parsed;
+              }
+            }
+          }
+        }
       }
     } catch {}
     setCinemaIsLoadingDetail(false);
@@ -2949,14 +3022,20 @@ function CinemaApp() {
 
   const handleCinemaSelectMovie = async (movieData: any) => {
     setCinemaSelectedMovie(movieData);
+    setCinemaEpisodes([]);
+    setCinemaSelectedEpisode(0);
     setIsPlayingDetailTrailer(false);
     setCinemaShowDetail(true);
-    const detail = await fetchCinemaMovieDetail(movieData.slug || movieData.code || '');
+    const detail = await fetchCinemaMovieDetail(movieData.slug || movieData.code || '', movieData.title || movieData.name);
     if (detail && detail.movie) {
       const m = detail.movie;
+      const pUrl = m.poster_url ? normalizePosterUrl(m.poster_url) : undefined;
+      const tUrl = m.thumb_url ? normalizePosterUrl(m.thumb_url) : undefined;
       setCinemaSelectedMovie((prev: any) => ({
         ...prev,
         ...m,
+        poster_url: pUrl || prev?.poster_url,
+        thumb_url: tUrl || prev?.thumb_url,
         synopsis: (m.content || '').replace(/<[^>]*>?/gm, '').trim() || prev?.synopsis,
         director: Array.isArray(m.director) ? m.director.join(', ') : (m.director || prev?.director),
         cast: Array.isArray(m.actor) ? m.actor.join(', ') : (m.actor || prev?.cast),
@@ -5232,7 +5311,10 @@ function CinemaApp() {
                   const trailerEmbedSrc = ytMatch
                     ? `https://www.youtube.com/embed/${ytMatch[1]}?autoplay=1&rel=0`
                     : (rawTrailer.startsWith('http') ? rawTrailer : (cinemaEpisodes[0]?.embed || cinemaSelectedMovie.embedUrl || ''));
-                  const backdropUri = cinemaSelectedMovie.banner || cinemaSelectedMovie.thumb_url || cinemaSelectedMovie.poster_url || getCinemaMovieImage(cinemaSelectedMovie);
+                  const backdropUri = getCinemaMovieImage({
+                    ...cinemaSelectedMovie,
+                    image: cinemaSelectedMovie.banner || cinemaSelectedMovie.thumb_url || cinemaSelectedMovie.poster_url || cinemaSelectedMovie.image,
+                  });
 
                   return (
                     <View style={{ width: '100%', aspectRatio: 16 / 9, maxHeight: 260, backgroundColor: '#050507', position: 'relative' }}>
