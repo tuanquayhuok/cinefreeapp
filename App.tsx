@@ -234,6 +234,7 @@ function CinemaApp() {
   const [fontSizeScale, setFontSizeScale] = useState<'small' | 'normal' | 'large'>('normal');
   const [isBoldTextState, setIsBoldTextState] = useState<boolean>(false);
   const [appLanguage, setAppLanguage] = useState<'vi' | 'en'>('vi');
+  const [isLiquidGlassEnabled, setIsLiquidGlassEnabled] = useState<boolean>(true);
   const systemColorScheme = useColorScheme();
   const [defaultVideoQuality, setDefaultVideoQuality] = useState<'4K' | '1080p' | '720p' | 'Auto'>('4K');
   const [preferredAudioLang, setPreferredAudioLang] = useState<'vietsub' | 'dub' | 'auto'>('auto');
@@ -263,6 +264,7 @@ function CinemaApp() {
         if (s.fontSizeScale === 'small' || s.fontSizeScale === 'normal' || s.fontSizeScale === 'large') setFontSizeScale(s.fontSizeScale);
         if (typeof s.isBoldText === 'boolean') setIsBoldTextState(s.isBoldText);
         if (s.appLanguage === 'vi' || s.appLanguage === 'en') setAppLanguage(s.appLanguage);
+        if (typeof s.isLiquidGlassEnabled === 'boolean') setIsLiquidGlassEnabled(s.isLiquidGlassEnabled);
         if (s.defaultVideoQuality) setDefaultVideoQuality(s.defaultVideoQuality);
         if (s.preferredAudioLang) setPreferredAudioLang(s.preferredAudioLang);
         if (typeof s.autoPlayNextEp === 'boolean') setAutoPlayNextEp(s.autoPlayNextEp);
@@ -289,13 +291,14 @@ function CinemaApp() {
     }).catch(() => {});
   }, []);
 
-  const persistAppSettings = (patch: Partial<{ themeMode: 'light' | 'dark' | 'auto'; systemTheme: 'default' | 'christmas' | 'tet' | 'halloween' | 'cyberpunk' | 'valentine'; fontSizeScale: 'small' | 'normal' | 'large'; isBoldText: boolean; appLanguage: 'vi' | 'en'; defaultVideoQuality: any; preferredAudioLang: any; autoPlayNextEp: boolean; cinemaDarkPlayerMode: boolean; autoSkipIntro: boolean; dataSaverMode: boolean; wifiOnlyDownload: boolean; parentalPinEnabled: boolean; subtitleSize: any; defaultPlaybackSpeed: any }>) => {
+  const persistAppSettings = (patch: Partial<{ themeMode: 'light' | 'dark' | 'auto'; systemTheme: 'default' | 'christmas' | 'tet' | 'halloween' | 'cyberpunk' | 'valentine'; fontSizeScale: 'small' | 'normal' | 'large'; isBoldText: boolean; appLanguage: 'vi' | 'en'; isLiquidGlassEnabled: boolean; defaultVideoQuality: any; preferredAudioLang: any; autoPlayNextEp: boolean; cinemaDarkPlayerMode: boolean; autoSkipIntro: boolean; dataSaverMode: boolean; wifiOnlyDownload: boolean; parentalPinEnabled: boolean; subtitleSize: any; defaultPlaybackSpeed: any }>) => {
     const next = {
       themeMode,
       systemTheme,
       fontSizeScale,
       isBoldText: isBoldTextState,
       appLanguage,
+      isLiquidGlassEnabled,
       defaultVideoQuality,
       preferredAudioLang,
       autoPlayNextEp,
@@ -536,12 +539,21 @@ function CinemaApp() {
   const accentColor = activeThemeCfg.accent;
   const themePalette = {
     bg: isLight ? activeThemeCfg.lightBg : activeThemeCfg.darkBg,
-    surface: isLight ? activeThemeCfg.lightSurface : activeThemeCfg.darkSurface,
-    card: isLight ? activeThemeCfg.lightCard : activeThemeCfg.darkCard,
+    surface: isLiquidGlassEnabled
+      ? (isLight ? 'rgba(255, 255, 255, 0.72)' : 'rgba(16, 18, 26, 0.68)')
+      : (isLight ? activeThemeCfg.lightSurface : activeThemeCfg.darkSurface),
+    card: isLiquidGlassEnabled
+      ? (isLight ? 'rgba(255, 255, 255, 0.66)' : 'rgba(22, 24, 34, 0.62)')
+      : (isLight ? activeThemeCfg.lightCard : activeThemeCfg.darkCard),
     accent: activeThemeCfg.accent,
     accentSoft: activeThemeCfg.accentSoft,
-    border: isLight ? '#E5E5EA' : activeThemeCfg.borderDark,
+    border: isLiquidGlassEnabled
+      ? (isLight ? 'rgba(255, 255, 255, 0.85)' : 'rgba(255, 255, 255, 0.18)')
+      : (isLight ? '#E5E5EA' : activeThemeCfg.borderDark),
   };
+  const glassWebStyle: any = Platform.OS === 'web' && isLiquidGlassEnabled
+    ? { backdropFilter: 'blur(24px) saturate(180%)', WebkitBackdropFilter: 'blur(24px) saturate(180%)' }
+    : null;
   const fontMult = fontSizeScale === 'small' ? 0.9 : fontSizeScale === 'large' ? 1.15 : 1;
   const isBoldText = isBoldTextState;
   const appSettings = { accentColor };
@@ -3164,17 +3176,20 @@ function CinemaApp() {
           {/* ═══════════════════════════════════════════════════════════════ */}
           {activeMainTab !== 'profile' && (
           <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              paddingHorizontal: 14,
-              paddingTop: Platform.OS === 'web' ? 10 : 6,
-              paddingBottom: 8,
-              backgroundColor: themePalette.surface,
-              borderBottomWidth: 1,
-              borderBottomColor: themePalette.border,
-            }}
+            style={[
+              {
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                paddingHorizontal: 14,
+                paddingTop: Platform.OS === 'web' ? 10 : 6,
+                paddingBottom: 8,
+                backgroundColor: themePalette.surface,
+                borderBottomWidth: 1,
+                borderBottomColor: themePalette.border,
+              },
+              glassWebStyle,
+            ]}
           >
             {/* Logo App CineFree chính thức nằm bên trái Header */}
             <TouchableOpacity
@@ -3315,58 +3330,29 @@ function CinemaApp() {
                     </TouchableOpacity>
 
                     {expandedMenuSection === 'watch' && (
-                      <View style={{ borderTopWidth: 1, borderTopColor: themePalette.border, paddingHorizontal: 12, paddingVertical: 8, gap: 6 }}>
-                        {[
-                          {
-                            label: 'Tạo Phòng Xem Cùng Bạn Bè',
-                            sub: 'Xem chung đồng bộ & chat trực tiếp',
-                            onPress: () => {
-                              setIsHeaderMenuOpen(false);
-                              setShowCreateRoomModal(true);
-                            },
-                          },
-                          {
-                            label: 'Cào API & Trích Xuất Phim Mới',
-                            sub: 'PhimAPI, OPhim, NguonC tốc độ cao',
-                            onPress: () => {
-                              setIsHeaderMenuOpen(false);
-                              setActiveMainTab('search');
-                              setCinemaTab('search');
-                            },
-                          },
-                          {
-                            label: 'Biểu Đồ Bảng Xếp Hạng',
-                            sub: 'Top 3 cột & mốc thời gian',
-                            onPress: () => {
-                              setIsHeaderMenuOpen(false);
-                              setActiveMainTab('ranking');
-                            },
-                          },
-                          {
-                            label: 'Kho Phim Xem Sau & Lịch Sử',
-                            sub: `${watchLaterMovies.length} phim đã lưu`,
-                            onPress: () => {
-                              setIsHeaderMenuOpen(false);
-                              setActiveMainTab('search');
-                              setLibrarySubTab('watchLater');
-                            },
-                          },
-                        ].map((child, cIdx) => (
-                          <TouchableOpacity
-                            key={cIdx}
-                            activeOpacity={0.75}
-                            onPress={child.onPress}
-                            style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 9, paddingHorizontal: 10, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)' }}
-                          >
-                            <View style={{ flex: 1 }}>
-                              <Text style={{ fontSize: 12.5, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>{child.label}</Text>
-                              <Text style={{ fontSize: 10, color: '#8E8E93', marginTop: 1 }}>{child.sub}</Text>
-                            </View>
-                            <Svg width={14} height={14} viewBox="0 0 24 24" fill="none">
-                              <SvgPath d="M9 18L15 12L9 6" stroke={themePalette.accent} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-                            </Svg>
-                          </TouchableOpacity>
-                        ))}
+                      <View style={{ borderTopWidth: 1, borderTopColor: themePalette.border, paddingHorizontal: 12, paddingVertical: 10, gap: 8 }}>
+                        <TouchableOpacity
+                          activeOpacity={0.75}
+                          onPress={() => {
+                            setIsHeaderMenuOpen(false);
+                            setShowCreateRoomModal(true);
+                          }}
+                          style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 10, paddingHorizontal: 12, borderRadius: 12, backgroundColor: themePalette.accentSoft, borderWidth: 1, borderColor: themePalette.accent }}
+                        >
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ fontSize: 13, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>Tạo Phòng Xem Cùng Bạn Bè</Text>
+                            <Text style={{ fontSize: 10.5, color: '#9CA3AF', marginTop: 2 }}>Tạo phòng chiếu riêng, mời bạn bè xem đồng bộ & chat trực tiếp</Text>
+                          </View>
+                          <Svg width={15} height={15} viewBox="0 0 24 24" fill="none">
+                            <SvgPath d="M9 18L15 12L9 6" stroke={themePalette.accent} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+                          </Svg>
+                        </TouchableOpacity>
+
+                        <View style={{ padding: 10, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)', borderWidth: 1, borderColor: themePalette.border }}>
+                          <Text style={{ fontSize: 11, fontWeight: '800', color: '#8E8E93' }}>
+                            Các chức năng khác (Watch Party Pro, Tải Phim Offline, AirPlay / TV) sẽ được update sau...
+                          </Text>
+                        </View>
                       </View>
                     )}
                   </View>
@@ -3388,7 +3374,7 @@ function CinemaApp() {
                         </View>
                         <View>
                           <Text style={{ fontSize: 13.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>Thông Tin App & Dev</Text>
-                          <Text style={{ fontSize: 10.5, color: '#8E8E93' }}>CineFree v2.0.3 • Giới thiệu & tác giả</Text>
+                          <Text style={{ fontSize: 10.5, color: '#8E8E93' }}>CineFree v2.0.3 • Chi tiết hệ thống & tác giả</Text>
                         </View>
                       </View>
                       <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
@@ -3398,17 +3384,24 @@ function CinemaApp() {
 
                     {expandedMenuSection === 'info' && (
                       <View style={{ borderTopWidth: 1, borderTopColor: themePalette.border, padding: 12, gap: 8 }}>
-                        <View style={{ padding: 10, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)' }}>
-                          <Text style={{ fontSize: 12, fontWeight: '900', color: themePalette.accent }}>Giới Thiệu CineFree</Text>
+                        <View style={{ padding: 11, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)' }}>
+                          <Text style={{ fontSize: 12.5, fontWeight: '900', color: themePalette.accent }}>Giới Thiệu CineFree (Holiday Edition)</Text>
                           <Text style={{ fontSize: 11, color: '#9CA3AF', marginTop: 4, lineHeight: 16 }}>
-                            CineFree (Holiday Edition v2.0.3) là ứng dụng xem phim trực tuyến đa nền tảng iOS/Android/Web hỗ trợ phát trực tiếp HLS (.m3u8), Trailer, 6 Theme theo mùa và phòng xem chung.
+                            CineFree là nền tảng xem phim chiếu rạp miễn phí trọn đời, không quảng cáo, hỗ trợ phát trực tiếp luồng HLS (.m3u8) & Trailer trên iOS, Android và Web cùng giao diện Liquid Glass & 6 Theme theo mùa.
                           </Text>
                         </View>
-                        <View style={{ padding: 10, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)' }}>
-                          <Text style={{ fontSize: 12, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>Nhà Phát Triển (Dev)</Text>
-                          <Text style={{ fontSize: 11, color: '#9CA3AF', marginTop: 3 }}>
-                            Quang Tuấn Dev (@tuanquayhuok) • React Native, Expo iOS & Fullstack Streaming.
-                          </Text>
+                        <View style={{ padding: 11, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)', gap: 4 }}>
+                          <Text style={{ fontSize: 12, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>Thông Số Kỹ Thuật</Text>
+                          <Text style={{ fontSize: 11, color: '#9CA3AF' }}>• Phiên bản: v2.0.3 (Build IPA & Web)</Text>
+                          <Text style={{ fontSize: 11, color: '#9CA3AF' }}>• Động cơ phát: Native WebView + Hls.js 1080p/4K</Text>
+                          <Text style={{ fontSize: 11, color: '#9CA3AF' }}>• Kho phim hiện có: {allCatalogMovies.length} phim đang sẵn sàng</Text>
+                          <Text style={{ fontSize: 11, color: '#9CA3AF' }}>• Giao diện: {isLiquidGlassEnabled ? 'Liquid Glass (Bật)' : 'Chuẩn (Tắt)'} • {systemTheme.toUpperCase()}</Text>
+                        </View>
+                        <View style={{ padding: 11, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)', gap: 3 }}>
+                          <Text style={{ fontSize: 12, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>Nhà Phát Triển (Developer)</Text>
+                          <Text style={{ fontSize: 11, color: '#9CA3AF' }}>• Tác giả: Quang Tuấn Dev (@tuanquayhuok)</Text>
+                          <Text style={{ fontSize: 11, color: '#9CA3AF' }}>• Chuyên môn: React Native, Expo iOS IPA, Streaming API</Text>
+                          <Text style={{ fontSize: 11, color: '#9CA3AF' }}>• Bản quyền: Watch More, Free Forever</Text>
                         </View>
                       </View>
                     )}
@@ -3430,7 +3423,7 @@ function CinemaApp() {
                         </View>
                         <View>
                           <Text style={{ fontSize: 13.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>Liên Hệ & Hỗ Trợ</Text>
-                          <Text style={{ fontSize: 10.5, color: '#8E8E93' }}>GitHub, góp ý & báo lỗi hệ thống</Text>
+                          <Text style={{ fontSize: 10.5, color: '#8E8E93' }}>GitHub, Telegram, Email góp ý & báo lỗi</Text>
                         </View>
                       </View>
                       <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
@@ -3445,14 +3438,25 @@ function CinemaApp() {
                           onPress={() => Linking.openURL('https://github.com/tuanquayhuok/cinefreeapp').catch(() => {})}
                           style={{ padding: 10, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)' }}
                         >
-                          <Text style={{ fontSize: 12, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>GitHub Mã Nguồn</Text>
+                          <Text style={{ fontSize: 12, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>GitHub Mã Nguồn & Tải IPA</Text>
                           <Text style={{ fontSize: 10.5, color: themePalette.accent, marginTop: 2 }}>github.com/tuanquayhuok/cinefreeapp</Text>
                         </TouchableOpacity>
                         <TouchableOpacity
                           activeOpacity={0.75}
                           onPress={() => {
                             setIsHeaderMenuOpen(false);
-                            triggerToast('Liên hệ hỗ trợ: support@cinefree.app', 'Liên Hệ Dev', 'info');
+                            triggerToast('Telegram hỗ trợ: @tuanquayhuok', 'Liên Hệ Telegram', 'info');
+                          }}
+                          style={{ padding: 10, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)' }}
+                        >
+                          <Text style={{ fontSize: 12, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>Telegram Hỗ Trợ Trực Tiếp</Text>
+                          <Text style={{ fontSize: 10.5, color: '#38BDF8', marginTop: 2 }}>@tuanquayhuok • Phản hồi 24/7</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          activeOpacity={0.75}
+                          onPress={() => {
+                            setIsHeaderMenuOpen(false);
+                            triggerToast('Email hỗ trợ: support@cinefree.app', 'Liên Hệ Email', 'info');
                           }}
                           style={{ padding: 10, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)' }}
                         >
@@ -7710,20 +7714,61 @@ function CinemaApp() {
             </View>
 
             {/* Thông số xác định thiết bị trực tiếp */}
-            <View style={{ backgroundColor: isLight ? '#F2F2F7' : '#191922', borderRadius: 12, padding: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+            <View style={{ backgroundColor: isLight ? '#F2F2F7' : '#191922', borderRadius: 12, padding: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Svg width={15} height={15} viewBox="0 0 24 24" fill="none">
-                  <SvgRect x="5" y="2" width="14" height="20" rx="2" stroke="#E50914" strokeWidth="2" />
-                  <SvgLine x1="12" y1="18" x2="12.01" y2="18" stroke="#E50914" strokeWidth="2.5" strokeLinecap="round" />
+                  <SvgRect x="5" y="2" width="14" height="20" rx="2" stroke={themePalette.accent} strokeWidth="2" />
+                  <SvgLine x1="12" y1="18" x2="12.01" y2="18" stroke={themePalette.accent} strokeWidth="2.5" strokeLinecap="round" />
                 </Svg>
                 <Text style={{ fontSize: 11.5 * fontMult, fontWeight: isBoldText ? '800' : '700', color: isLight ? '#1C1C1E' : '#E5E7EB' }}>
                   {Platform.OS === 'web' ? 'Web Browser' : Platform.OS === 'ios' ? 'iOS / iPhone' : 'Android'} • {Math.round(Dimensions.get('window').width)}×{Math.round(Dimensions.get('window').height)}
                 </Text>
               </View>
-              <Text style={{ fontSize: 11 * fontMult, fontWeight: '800', color: '#E50914' }}>
+              <Text style={{ fontSize: 11 * fontMult, fontWeight: '800', color: themePalette.accent }}>
                 OS: {systemColorScheme === 'light' ? 'Sáng' : 'Tối'}
               </Text>
             </View>
+
+            {/* Nút Bật / Tắt Hiệu Ứng Liquid Glass Toàn App */}
+            <TouchableOpacity
+              activeOpacity={0.8}
+              onPress={() => {
+                const nextVal = !isLiquidGlassEnabled;
+                setIsLiquidGlassEnabled(nextVal);
+                persistAppSettings({ isLiquidGlassEnabled: nextVal });
+                triggerToast(nextVal ? 'Đã bật hiệu ứng kính lỏng Liquid Glass!' : 'Đã tắt hiệu ứng Liquid Glass', 'Liquid Glass', nextVal ? 'success' : 'info');
+              }}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                paddingTop: 10,
+                borderTopWidth: 1,
+                borderTopColor: themePalette.border,
+              }}
+            >
+              <View style={{ flex: 1, paddingRight: 10 }}>
+                <Text style={{ fontSize: 13 * fontMult, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>
+                  Hiệu Ứng Liquid Glass (iOS 26)
+                </Text>
+                <Text style={{ fontSize: 11, color: '#8E8E93', marginTop: 2 }}>
+                  Làm mờ kính nổi cho thanh Footer, Header & các thẻ giao diện
+                </Text>
+              </View>
+              <View
+                style={{
+                  width: 48,
+                  height: 28,
+                  borderRadius: 14,
+                  backgroundColor: isLiquidGlassEnabled ? themePalette.accent : (isLight ? '#D1D1D6' : '#3A3A44'),
+                  justifyContent: 'center',
+                  paddingHorizontal: 3,
+                  alignItems: isLiquidGlassEnabled ? 'flex-end' : 'flex-start',
+                }}
+              >
+                <View style={{ width: 22, height: 22, borderRadius: 11, backgroundColor: '#FFFFFF' }} />
+              </View>
+            </TouchableOpacity>
           </View>
 
           {/* 0b. Cỡ Chữ, Chữ In Đậm/Nhạt & Ngôn Ngữ (Bê từ LockX) */}
@@ -8230,16 +8275,40 @@ function CinemaApp() {
           {/* ═══════════════════════════════════════════════════════════════ */}
           {activeMainTab !== 'profile' && (
           <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-around',
-              paddingTop: 8,
-              paddingBottom: Platform.OS === 'ios' ? 24 : 10,
-              backgroundColor: themePalette.surface,
-              borderTopWidth: 1,
-              borderTopColor: themePalette.border,
-            }}
+            style={[
+              isLiquidGlassEnabled
+                ? {
+                    position: 'absolute',
+                    left: 12,
+                    right: 12,
+                    bottom: Platform.OS === 'ios' ? 16 : 10,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-around',
+                    paddingVertical: 7,
+                    paddingHorizontal: 8,
+                    borderRadius: 28,
+                    backgroundColor: isLight ? 'rgba(255, 255, 255, 0.72)' : 'rgba(18, 20, 30, 0.66)',
+                    borderWidth: 1.2,
+                    borderColor: isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(255, 255, 255, 0.22)',
+                    shadowColor: '#000000',
+                    shadowOffset: { width: 0, height: 10 },
+                    shadowOpacity: 0.42,
+                    shadowRadius: 20,
+                    zIndex: 80,
+                  }
+                : {
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-around',
+                    paddingTop: 8,
+                    paddingBottom: Platform.OS === 'ios' ? 24 : 10,
+                    backgroundColor: themePalette.surface,
+                    borderTopWidth: 1,
+                    borderTopColor: themePalette.border,
+                  },
+              glassWebStyle,
+            ]}
           >
             {/* 1. Trang Chủ */}
             <TouchableOpacity
@@ -8248,7 +8317,14 @@ function CinemaApp() {
                 setActiveMainTab('home');
                 setCinemaTab('explore');
               }}
-              style={{ alignItems: 'center', gap: 3, flex: 1 }}
+              style={{
+                alignItems: 'center',
+                gap: 3,
+                flex: 1,
+                paddingVertical: isLiquidGlassEnabled ? 5 : 0,
+                borderRadius: 20,
+                backgroundColor: isLiquidGlassEnabled && activeMainTab === 'home' ? themePalette.accentSoft : 'transparent',
+              }}
             >
               <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
                 <SvgPath
@@ -8271,7 +8347,14 @@ function CinemaApp() {
               onPress={() => {
                 setActiveMainTab('ranking');
               }}
-              style={{ alignItems: 'center', gap: 3, flex: 1 }}
+              style={{
+                alignItems: 'center',
+                gap: 3,
+                flex: 1,
+                paddingVertical: isLiquidGlassEnabled ? 5 : 0,
+                borderRadius: 20,
+                backgroundColor: isLiquidGlassEnabled && activeMainTab === 'ranking' ? themePalette.accentSoft : 'transparent',
+              }}
             >
               <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
                 <SvgPath
@@ -8311,7 +8394,14 @@ function CinemaApp() {
                 setActiveMainTab('search');
                 setCinemaTab('search');
               }}
-              style={{ alignItems: 'center', gap: 3, flex: 1 }}
+              style={{
+                alignItems: 'center',
+                gap: 3,
+                flex: 1,
+                paddingVertical: isLiquidGlassEnabled ? 5 : 0,
+                borderRadius: 20,
+                backgroundColor: isLiquidGlassEnabled && activeMainTab === 'search' ? themePalette.accentSoft : 'transparent',
+              }}
             >
               <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
                 <SvgCircle cx="12" cy="12" r="10" stroke={activeMainTab === 'search' ? themePalette.accent : '#8E8E93'} strokeWidth="2" />
@@ -8326,7 +8416,14 @@ function CinemaApp() {
             <TouchableOpacity
               activeOpacity={0.75}
               onPress={() => setActiveMainTab('settings')}
-              style={{ alignItems: 'center', gap: 3, flex: 1 }}
+              style={{
+                alignItems: 'center',
+                gap: 3,
+                flex: 1,
+                paddingVertical: isLiquidGlassEnabled ? 5 : 0,
+                borderRadius: 20,
+                backgroundColor: isLiquidGlassEnabled && activeMainTab === 'settings' ? themePalette.accentSoft : 'transparent',
+              }}
             >
               <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
                 <SvgCircle cx="12" cy="12" r="3" stroke={activeMainTab === 'settings' ? themePalette.accent : '#8E8E93'} strokeWidth="2" />
