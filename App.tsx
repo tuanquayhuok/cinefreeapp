@@ -2998,15 +2998,31 @@ function CinemaApp() {
         }
       }
 
-      // Nếu slug không khớp trên PhimAPI -> tự động tìm đúng phim theo tên thật
+      // Nếu slug không khớp trên PhimAPI -> chỉ nhận kết quả tìm kiếm khớp đúng tên phim
       const kw = (fallbackTitle || cleanSlug.replace(/-/g, ' ')).trim();
       if (kw) {
-        const sRes = await fetch(`https://phimapi.com/v1/api/tim-kiem?keyword=${encodeURIComponent(kw)}&limit=5`);
+        const normVn = (s: string) =>
+          String(s || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/đ/g, 'd')
+            .replace(/Đ/g, 'D')
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+        const baseKw = normVn(kw.replace(/\(.*?\)/g, '').split(':')[0]);
+        const sRes = await fetch(`https://phimapi.com/v1/api/tim-kiem?keyword=${encodeURIComponent(kw)}&limit=10`);
         if (sRes.ok) {
           const sJson = await sRes.json();
-          const firstItem = sJson?.data?.items?.[0];
-          if (firstItem?.slug) {
-            const dRes = await fetch(`https://phimapi.com/phim/${encodeURIComponent(firstItem.slug)}`);
+          const items = Array.isArray(sJson?.data?.items) ? sJson.data.items : [];
+          const matchedItem = items.find((it: any) => {
+            const n = normVn(it?.name || '');
+            const o = normVn(it?.origin_name || '');
+            return baseKw.length >= 2 && (n === baseKw || n.includes(baseKw) || o === baseKw || o.includes(baseKw));
+          });
+          if (matchedItem?.slug) {
+            const dRes = await fetch(`https://phimapi.com/phim/${encodeURIComponent(matchedItem.slug)}`);
             if (dRes.ok) {
               const parsed = parseDetailPayload(await dRes.json());
               if (parsed) {
