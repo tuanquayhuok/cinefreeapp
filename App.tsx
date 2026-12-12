@@ -3015,6 +3015,12 @@ function CinemaApp() {
         if (prev.some((m) => m.id === `sys-join-${ev.ts}`)) return prev;
         return [...prev, { id: `sys-join-${ev.ts || Date.now()}`, user: 'Hệ Thống', text: `${ev.guestName || 'Bạn Bè'} đã tham gia phòng!`, time: 'Vừa xong' }];
       });
+    } else if (ev.type === 'ROOM_SYNC_STATE') {
+      if (ev.movie) setWatchRoomSelectedMovie(ev.movie);
+      if (Array.isArray(ev.queue)) setWatchRoomQueue(ev.queue);
+      if (typeof ev.hostReady === 'boolean') setWatchRoomHostReady(ev.hostReady);
+      if (typeof ev.guestReady === 'boolean') setWatchRoomGuestReady(ev.guestReady);
+      if (ev.isPlaying) setWatchRoomIsPlaying(true);
     } else if (ev.type === 'READY_UPDATE') {
       if (ev.role === 'host') setWatchRoomHostReady(!!ev.ready);
       if (ev.role === 'guest') setWatchRoomGuestReady(!!ev.ready);
@@ -3130,6 +3136,62 @@ function CinemaApp() {
   }, [applyWatchPartyEvent, watchRoomClientId]);
 
   useEffect(() => {
+    if (watchRoomStep === 'room' && watchRoomHostReady && watchRoomGuestReady && watchRoomGuestName) {
+      setWatchRoomIsPlaying(true);
+    }
+  }, [watchRoomStep, watchRoomHostReady, watchRoomGuestReady, watchRoomGuestName]);
+
+  useEffect(() => {
+    if (watchRoomStep === 'room' && watchRoomRole === 'host' && watchRoomGuestName && watchRoomCode) {
+      publishWatchPartyEvent(watchRoomCode, {
+        type: 'ROOM_SYNC_STATE',
+        movie: watchRoomSelectedMovie,
+        queue: watchRoomQueue,
+        hostReady: watchRoomHostReady,
+        guestReady: watchRoomGuestReady,
+        isPlaying: watchRoomIsPlaying,
+      });
+    }
+  }, [watchRoomStep, watchRoomRole, watchRoomGuestName]);
+
+  const fetchPublicWatchRooms = useCallback(async () => {
+    try {
+      const res = await fetch(`https://ntfy.sh/cinefree_public_lobby_v1/json?poll=1&since=2h`);
+      if (res.ok) {
+        const txt = await res.text();
+        const lines = txt.trim().split('\n').filter(Boolean);
+        const realRooms: any[] = [];
+        for (const ln of lines) {
+          try {
+            const outer = JSON.parse(ln);
+            if (outer?.event === 'message' && outer?.message) {
+              const inner = JSON.parse(outer.message);
+              if (inner?.type === 'PUBLIC_ROOM' && inner.code && inner.movie) {
+                realRooms.push(inner);
+              }
+            }
+          } catch {}
+        }
+        if (realRooms.length > 0) {
+          setWatchRoomPublicList((prev) => {
+            const map = new Map<string, any>();
+            for (const r of [...realRooms.reverse(), ...prev]) {
+              if (r?.code && !map.has(r.code)) map.set(r.code, r);
+            }
+            return Array.from(map.values());
+          });
+        }
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (activeMainTab === 'watchRoom' && watchRoomLobbyTab === 'join') {
+      fetchPublicWatchRooms();
+    }
+  }, [activeMainTab, watchRoomLobbyTab, fetchPublicWatchRooms]);
+
+  useEffect(() => {
     return () => {
       try { watchRoomWsRef.current?.close(); } catch {}
       try { watchRoomBcRef.current?.close(); } catch {}
@@ -3198,6 +3260,19 @@ function CinemaApp() {
     ]);
     AsyncStorage.setItem(`cinefree_wp_local_${newCode}`, JSON.stringify(roomPayload)).catch(() => {});
     publishWatchPartyEvent(newCode, roomPayload);
+    fetch('https://ntfy.sh/cinefree_public_lobby_v1', {
+      method: 'POST',
+      body: JSON.stringify({
+        type: 'PUBLIC_ROOM',
+        code: newCode,
+        roomName: finalRoomName,
+        hostName: hostAuthor,
+        hasPassword: !!roomPw,
+        password: roomPw,
+        movie: normalizedMain,
+        memberCount: 1,
+      }),
+    }).catch(() => {});
     setWatchRoomStep('room');
     setWatchRoomIsJoining(false);
     triggerToast(`Đã tạo phòng "${finalRoomName}" (Mã: ${newCode})!`, 'Phòng Xem Chung', 'success');
@@ -7179,11 +7254,24 @@ function CinemaApp() {
                     </TouchableOpacity>
                   </View>
 
-                  {/* B. TÌM KIẾM & DANH SÁCH PHÒNG HIỆN CÓ */}
+                  {/* B. TÌM KIẾM & DANH SÁCH PHÒNG THẬT HIỆN CÓ */}
                   <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border }}>
-                    <Text style={{ fontSize: 14.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', marginBottom: 10 }}>
-                      Phòng Hiện Có ({watchRoomPublicList.length + cinemaRooms.length})
-                    </Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                      <Text style={{ fontSize: 14.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>
+                        Phòng Hiện Có ({watchRoomPublicList.length})
+                      </Text>
+                      <TouchableOpacity
+                        activeOpacity={0.75}
+                        onPress={fetchPublicWatchRooms}
+                        style={{ flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: themePalette.accentSoft, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 10 }}
+                      >
+                        <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
+                          <SvgPath d="M23 4V10H17M1 20V14H7" stroke={themePalette.accent} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                          <SvgPath d="M3.51 9A9 9 0 0118.36 5.64L23 10M1 14L5.64 18.36A9 9 0 0020.49 15" stroke={themePalette.accent} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                        </Svg>
+                        <Text style={{ fontSize: 11, fontWeight: '800', color: themePalette.accent }}>Làm Mới</Text>
+                      </TouchableOpacity>
+                    </View>
                     <TextInput
                       value={watchRoomSearchQuery}
                       onChangeText={setWatchRoomSearchQuery}
@@ -7203,18 +7291,7 @@ function CinemaApp() {
                     />
 
                     {(() => {
-                      const combinedRooms = [
-                        ...watchRoomPublicList,
-                        ...cinemaRooms.map((cr, idx) => ({
-                          code: String(100100 + idx),
-                          roomName: cr.name,
-                          hostName: cr.hostName,
-                          hasPassword: false,
-                          password: '',
-                          movie: allCatalogMovies.find((m: any) => m.title.toLowerCase().includes(cr.movieTitle.toLowerCase())) || allCatalogMovies[idx % allCatalogMovies.length],
-                          memberCount: cr.memberCount,
-                        })),
-                      ].filter((rm) => {
+                      const combinedRooms = watchRoomPublicList.filter((rm) => {
                         if (!watchRoomSearchQuery.trim()) return true;
                         const q = watchRoomSearchQuery.trim().toLowerCase();
                         return (
@@ -7226,9 +7303,15 @@ function CinemaApp() {
                       });
 
                       return combinedRooms.length === 0 ? (
-                        <Text style={{ fontSize: 12, color: '#8E8E93', textAlign: 'center', paddingVertical: 16 }}>
-                          Không tìm thấy phòng phù hợp.
-                        </Text>
+                        <View style={{ alignItems: 'center', paddingVertical: 22, gap: 8 }}>
+                          <Svg width={32} height={32} viewBox="0 0 24 24" fill="none">
+                            <SvgRect x="2" y="6" width="20" height="14" rx="3" stroke="#8E8E93" strokeWidth="1.8" />
+                            <SvgPolygon points="10,10 15,13 10,16" fill="#8E8E93" />
+                          </Svg>
+                          <Text style={{ fontSize: 12, color: '#8E8E93', textAlign: 'center' }}>
+                            Chưa có phòng thật nào đang mở. Hãy tạo phòng mới hoặc nhập mã 6 số!
+                          </Text>
+                        </View>
                       ) : (
                         <View style={{ gap: 10 }}>
                           {combinedRooms.map((rm, rIdx) => (
@@ -7297,25 +7380,42 @@ function CinemaApp() {
                     const embed = watchRoomSelectedMovie?.embedUrl || (stream ? `https://player.phimapi.com/player/?url=${encodeURIComponent(stream)}` : '');
                     const isHls = !!stream && stream.includes('.m3u8');
                     const hlsSrc = stream.replace(/"/g, '&quot;');
-                    const htmlBody = `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;}video{width:100%;height:100%;object-fit:contain;}</style><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script></head><body><video id="v" controls autoplay playsinline webkit-playsinline></video><script>(function(){var s="${hlsSrc}";var v=document.getElementById('v');if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=s;v.play().catch(function(){});}else if(window.Hls&&Hls.isSupported()){var h=new Hls();h.loadSource(s);h.attachMedia(v);h.on(Hls.Events.MANIFEST_PARSED,function(){v.play().catch(function(){});});}else{v.src=s;}})();</script></body></html>`;
-                    if (Platform.OS === 'web') {
-                      return React.createElement('iframe', {
-                        src: embed || 'about:blank',
-                        style: { width: '100%', height: '100%', border: 'none', backgroundColor: '#000' },
-                        allow: 'autoplay; encrypted-media; fullscreen',
-                        allowFullScreen: true,
-                      });
-                    }
+                    const lockedHtmlBody = `<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;user-select:none;}video{width:100%;height:100%;object-fit:contain;pointer-events:none;}</style><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script></head><body><video id="v" autoplay playsinline webkit-playsinline></video><script>(function(){var s="${hlsSrc}";var v=document.getElementById('v');var lastT=0;function start(){v.play().catch(function(){v.muted=true;v.play().catch(function(){});});}v.addEventListener('pause',function(){start();});v.addEventListener('seeking',function(){if(Math.abs(v.currentTime-lastT)>2){v.currentTime=lastT;}});setInterval(function(){if(!v.paused){lastT=v.currentTime;}},400);if(v.canPlayType('application/vnd.apple.mpegurl')){v.src=s;start();}else if(window.Hls&&Hls.isSupported()){var h=new Hls();h.loadSource(s);h.attachMedia(v);h.on(Hls.Events.MANIFEST_PARSED,function(){start();});}else{v.src=s;start();}})();</script></body></html>`;
                     return (
-                      <NativeWebView
-                        source={isHls ? { html: htmlBody, baseUrl: 'https://cinefree.app' } : { uri: embed || 'about:blank' }}
-                        style={{ flex: 1, backgroundColor: '#000' }}
-                        allowsInlineMediaPlayback
-                        mediaPlaybackRequiresUserAction={false}
-                        allowsFullscreenVideo
-                        javaScriptEnabled
-                        domStorageEnabled
-                      />
+                      <View style={{ flex: 1, position: 'relative' }} pointerEvents="none">
+                        {Platform.OS === 'web' ? (
+                          isHls ? (
+                            React.createElement('iframe', {
+                              srcDoc: lockedHtmlBody,
+                              style: { width: '100%', height: '100%', border: 'none', backgroundColor: '#000', pointerEvents: 'none' },
+                              allow: 'autoplay; encrypted-media; fullscreen',
+                            })
+                          ) : (
+                            React.createElement('iframe', {
+                              src: embed || 'about:blank',
+                              style: { width: '100%', height: '100%', border: 'none', backgroundColor: '#000', pointerEvents: 'none' },
+                              allow: 'autoplay; encrypted-media; fullscreen',
+                            })
+                          )
+                        ) : (
+                          <NativeWebView
+                            source={isHls ? { html: lockedHtmlBody, baseUrl: 'https://cinefree.app' } : { uri: embed || 'about:blank' }}
+                            style={{ flex: 1, backgroundColor: '#000' }}
+                            allowsInlineMediaPlayback
+                            mediaPlaybackRequiresUserAction={false}
+                            javaScriptEnabled
+                            domStorageEnabled
+                          />
+                        )}
+                        <View style={{ position: 'absolute', top: 10, left: 10, flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'rgba(220, 38, 38, 0.88)', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8 }}>
+                          <Svg width={10} height={10} viewBox="0 0 24 24" fill="#FFFFFF">
+                            <SvgCircle cx="12" cy="12" r="8" />
+                          </Svg>
+                          <Text style={{ fontSize: 10, fontWeight: '900', color: '#FFFFFF', letterSpacing: 0.4 }}>
+                            LIVE ĐỒNG BỘ • ĐÃ KHÓA TUA/PAUSE
+                          </Text>
+                        </View>
+                      </View>
                     );
                   })()
                 ) : (
@@ -7374,9 +7474,18 @@ function CinemaApp() {
                       <Text numberOfLines={1} style={{ fontSize: 12.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', marginTop: 2 }}>
                         {watchRoomHostName || 'Chủ Phòng'}
                       </Text>
-                      <Text style={{ fontSize: 10.5, fontWeight: '800', color: watchRoomHostReady ? '#30D158' : '#F59E0B', marginTop: 4 }}>
-                        {watchRoomHostReady ? '✓ Đã Sẵn Sàng' : '• Chưa Sẵn Sàng'}
-                      </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 4 }}>
+                        <Svg width={12} height={12} viewBox="0 0 24 24" fill="none">
+                          {watchRoomHostReady ? (
+                            <SvgPath d="M20 6L9 17L4 12" stroke="#30D158" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" />
+                          ) : (
+                            <SvgCircle cx="12" cy="12" r="5" fill="#F59E0B" />
+                          )}
+                        </Svg>
+                        <Text style={{ fontSize: 10.5, fontWeight: '800', color: watchRoomHostReady ? '#30D158' : '#F59E0B' }}>
+                          {watchRoomHostReady ? 'Đã Sẵn Sàng' : 'Chưa Sẵn Sàng'}
+                        </Text>
+                      </View>
                     </View>
 
                     <View style={{ flex: 1, padding: 10, borderRadius: 12, backgroundColor: isLight ? '#F2F2F7' : '#0E0E15', borderWidth: 1, borderColor: watchRoomGuestReady ? '#30D158' : themePalette.border }}>
@@ -7384,45 +7493,55 @@ function CinemaApp() {
                       <Text numberOfLines={1} style={{ fontSize: 12.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', marginTop: 2 }}>
                         {watchRoomGuestName || 'Đang chờ vào...'}
                       </Text>
-                      <Text style={{ fontSize: 10.5, fontWeight: '800', color: !watchRoomGuestName ? '#71717A' : watchRoomGuestReady ? '#30D158' : '#F59E0B', marginTop: 4 }}>
-                        {!watchRoomGuestName ? '• Chưa Tham Gia' : watchRoomGuestReady ? '✓ Đã Sẵn Sàng' : '• Chưa Sẵn Sàng'}
-                      </Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 4 }}>
+                        <Svg width={12} height={12} viewBox="0 0 24 24" fill="none">
+                          {watchRoomGuestReady ? (
+                            <SvgPath d="M20 6L9 17L4 12" stroke="#30D158" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" />
+                          ) : (
+                            <SvgCircle cx="12" cy="12" r="5" fill={!watchRoomGuestName ? '#71717A' : '#F59E0B'} />
+                          )}
+                        </Svg>
+                        <Text style={{ fontSize: 10.5, fontWeight: '800', color: !watchRoomGuestName ? '#71717A' : watchRoomGuestReady ? '#30D158' : '#F59E0B' }}>
+                          {!watchRoomGuestName ? 'Chưa Tham Gia' : watchRoomGuestReady ? 'Đã Sẵn Sàng' : 'Chưa Sẵn Sàng'}
+                        </Text>
+                      </View>
                     </View>
                   </View>
 
-                  <View style={{ flexDirection: 'row', gap: 10 }}>
+                  {watchRoomHostReady && watchRoomGuestReady ? (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: 'rgba(22, 163, 74, 0.16)', borderWidth: 1, borderColor: '#16A34A', paddingVertical: 12, borderRadius: 12 }}>
+                      <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                        <SvgRect x="5" y="11" width="14" height="10" rx="2" stroke="#30D158" strokeWidth="2.2" />
+                        <SvgPath d="M8 11V7A4 4 0 0116 7V11" stroke="#30D158" strokeWidth="2.2" strokeLinecap="round" />
+                      </Svg>
+                      <Text style={{ fontSize: 12, fontWeight: '900', color: '#30D158' }}>
+                        ĐANG PHÁT ĐỒNG BỘ • ĐÃ KHÓA TUA & TẠM DỪNG
+                      </Text>
+                    </View>
+                  ) : (
                     <TouchableOpacity
                       activeOpacity={0.85}
                       onPress={handleToggleWatchReady}
                       style={{
-                        flex: 1,
                         backgroundColor: (watchRoomRole === 'host' ? watchRoomHostReady : watchRoomGuestReady) ? '#16A34A' : themePalette.accent,
                         paddingVertical: 12,
                         borderRadius: 12,
                         alignItems: 'center',
+                        flexDirection: 'row',
+                        justifyContent: 'center',
+                        gap: 6,
                       }}
                     >
+                      {(watchRoomRole === 'host' ? watchRoomHostReady : watchRoomGuestReady) && (
+                        <Svg width={15} height={15} viewBox="0 0 24 24" fill="none">
+                          <SvgPath d="M20 6L9 17L4 12" stroke="#FFFFFF" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" />
+                        </Svg>
+                      )}
                       <Text style={{ fontSize: 13, fontWeight: '900', color: '#FFFFFF' }}>
-                        {(watchRoomRole === 'host' ? watchRoomHostReady : watchRoomGuestReady) ? '✓ ĐÃ SẴN SÀNG' : 'TÔI ĐÃ SẴN SÀNG'}
+                        {(watchRoomRole === 'host' ? watchRoomHostReady : watchRoomGuestReady) ? 'ĐÃ SẴN SÀNG (CHỜ ĐỐI PHƯƠNG)' : 'TÔI ĐÃ SẴN SÀNG'}
                       </Text>
                     </TouchableOpacity>
-
-                    {watchRoomHostReady && watchRoomGuestReady && (
-                      <TouchableOpacity
-                        activeOpacity={0.85}
-                        onPress={() => {
-                          const nextPlay = !watchRoomIsPlaying;
-                          setWatchRoomIsPlaying(nextPlay);
-                          publishWatchPartyEvent(watchRoomCode, { type: 'PLAYBACK_SYNC', isPlaying: nextPlay });
-                        }}
-                        style={{ paddingHorizontal: 16, paddingVertical: 12, borderRadius: 12, backgroundColor: '#2563EB', alignItems: 'center' }}
-                      >
-                        <Text style={{ fontSize: 12.5, fontWeight: '900', color: '#FFFFFF' }}>
-                          {watchRoomIsPlaying ? 'Tạm Dừng' : 'Phát Ngay'}
-                        </Text>
-                      </TouchableOpacity>
-                    )}
-                  </View>
+                  )}
                 </View>
 
                 {/* DANH SÁCH PHIM ĐÃ THÊM TRONG PHÒNG (+ THÊM PHIM NỮA) */}
@@ -7485,32 +7604,56 @@ function CinemaApp() {
                         {watchRoomPeerTyping} đang nhập...
                       </Text>
                     ) : (
-                      <Text style={{ fontSize: 10.5, color: '#30D158', fontWeight: '700' }}>● Kết nối trực tiếp</Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                        <Svg width={8} height={8} viewBox="0 0 16 16" fill="#30D158">
+                          <SvgCircle cx="8" cy="8" r="7" />
+                        </Svg>
+                        <Text style={{ fontSize: 10.5, color: '#30D158', fontWeight: '700' }}>Kết nối trực tiếp</Text>
+                      </View>
                     )}
                   </View>
 
-                  {/* Cảm xúc tương tác bay live trên cả 2 thiết bị */}
+                  {/* Cảm xúc tương tác SVG bay live trên cả 2 thiết bị */}
                   {watchRoomFloatingReactions.length > 0 && (
                     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
                       {watchRoomFloatingReactions.map((rx) => (
-                        <View key={rx.id} style={{ flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: themePalette.accentSoft, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 12 }}>
-                          <Text style={{ fontSize: 13 }}>{rx.emoji}</Text>
+                        <View key={rx.id} style={{ flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: themePalette.accentSoft, paddingHorizontal: 9, paddingVertical: 4, borderRadius: 12 }}>
+                          <Svg width={14} height={14} viewBox="0 0 24 24" fill={rx.emoji === 'heart' ? '#EF4444' : rx.emoji === 'fire' ? '#F97316' : rx.emoji === 'star' ? '#FBBF24' : '#38BDF8'}>
+                            {rx.emoji === 'heart' && <SvgPath d="M12 21.35L10.55 20.03C5.4 15.36 2 12.28 2 8.5C2 5.42 4.42 3 7.5 3C9.24 3 10.91 3.81 12 5.09C13.09 3.81 14.76 3 16.5 3C19.58 3 22 5.42 22 8.5C22 12.28 18.6 15.36 13.45 20.04L12 21.35Z" />}
+                            {rx.emoji === 'fire' && <SvgPath d="M12.5 2C12.5 2 17 6.2 17 11.2C17 12.6 16.4 13.9 15.4 14.8C15.9 13.7 15.8 12.2 14.9 11.2C14.9 11.2 14.6 13.2 13.1 14.1C12.1 14.7 10.9 14.4 10.3 13.4C9.5 12.1 10.2 10.1 11.2 9.1C8.3 9.8 6.5 12.4 6.5 15.2C6.5 18.6 9.1 21.5 12.5 21.5C16.1 21.5 19 18.6 19 15C19 9.5 14.5 4.2 12.5 2Z" />}
+                            {rx.emoji === 'star' && <SvgPolygon points="12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02 12,17.77 5.82,21.02 7,14.14 2,9.27 8.91,8.26" />}
+                            {rx.emoji === 'bolt' && <SvgPolygon points="13,2 4,14 11,14 10,22 20,10 13,10" />}
+                            {rx.emoji === 'like' && <SvgPath d="M14 9V5A3 3 0 0011 2L7 11V22H18.28A2 2 0 0020.24 20.32L21.62 12.32A2 2 0 0019.66 10H14V9ZM2 11H5V22H2V11Z" />}
+                          </Svg>
                           <Text style={{ fontSize: 10, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>{rx.user}</Text>
                         </View>
                       ))}
                     </View>
                   )}
 
-                  {/* Thanh reaction nhanh */}
+                  {/* Thanh reaction SVG thuần */}
                   <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, marginBottom: 10 }}>
-                    {['❤️', '😂', '🔥', '👏', '🍿', '😱'].map((emo) => (
+                    {[
+                      { key: 'heart', label: 'Thả Tim', color: '#EF4444' },
+                      { key: 'fire', label: 'Cháy Quá', color: '#F97316' },
+                      { key: 'like', label: 'Tuyệt Vời', color: '#38BDF8' },
+                      { key: 'star', label: 'Đỉnh Cao', color: '#FBBF24' },
+                      { key: 'bolt', label: 'Căng Quá', color: '#A855F7' },
+                    ].map((rxItem) => (
                       <TouchableOpacity
-                        key={emo}
+                        key={rxItem.key}
                         activeOpacity={0.75}
-                        onPress={() => handleSendWatchReaction(emo)}
-                        style={{ paddingHorizontal: 11, paddingVertical: 6, borderRadius: 16, backgroundColor: isLight ? '#F2F2F7' : '#12121A', borderWidth: 1, borderColor: themePalette.border }}
+                        onPress={() => handleSendWatchReaction(rxItem.key)}
+                        style={{ flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 11, paddingVertical: 6, borderRadius: 16, backgroundColor: isLight ? '#F2F2F7' : '#12121A', borderWidth: 1, borderColor: themePalette.border }}
                       >
-                        <Text style={{ fontSize: 14 }}>{emo}</Text>
+                        <Svg width={14} height={14} viewBox="0 0 24 24" fill={rxItem.color}>
+                          {rxItem.key === 'heart' && <SvgPath d="M12 21.35L10.55 20.03C5.4 15.36 2 12.28 2 8.5C2 5.42 4.42 3 7.5 3C9.24 3 10.91 3.81 12 5.09C13.09 3.81 14.76 3 16.5 3C19.58 3 22 5.42 22 8.5C22 12.28 18.6 15.36 13.45 20.04L12 21.35Z" />}
+                          {rxItem.key === 'fire' && <SvgPath d="M12.5 2C12.5 2 17 6.2 17 11.2C17 12.6 16.4 13.9 15.4 14.8C15.9 13.7 15.8 12.2 14.9 11.2C14.9 11.2 14.6 13.2 13.1 14.1C12.1 14.7 10.9 14.4 10.3 13.4C9.5 12.1 10.2 10.1 11.2 9.1C8.3 9.8 6.5 12.4 6.5 15.2C6.5 18.6 9.1 21.5 12.5 21.5C16.1 21.5 19 18.6 19 15C19 9.5 14.5 4.2 12.5 2Z" />}
+                          {rxItem.key === 'star' && <SvgPolygon points="12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02 12,17.77 5.82,21.02 7,14.14 2,9.27 8.91,8.26" />}
+                          {rxItem.key === 'bolt' && <SvgPolygon points="13,2 4,14 11,14 10,22 20,10 13,10" />}
+                          {rxItem.key === 'like' && <SvgPath d="M14 9V5A3 3 0 0011 2L7 11V22H18.28A2 2 0 0020.24 20.32L21.62 12.32A2 2 0 0019.66 10H14V9ZM2 11H5V22H2V11Z" />}
+                        </Svg>
+                        <Text style={{ fontSize: 11, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>{rxItem.label}</Text>
                       </TouchableOpacity>
                     ))}
                   </ScrollView>
