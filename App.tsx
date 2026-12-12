@@ -691,9 +691,10 @@ function CinemaApp() {
     }
   }, []);
 
-  // States cho tính năng Bình Luận (Thích, Trả lời bình luận, Đăng bình luận)
+  // States cho tính năng Bình Luận THẬT (Không dùng bình luận ảo, lưu AsyncStorage)
   const [movieComments, setMovieComments] = useState<Array<{
     id: string;
+    movieKey?: string;
     user: string;
     avatarBg: string;
     badge?: string;
@@ -710,61 +711,20 @@ function CinemaApp() {
       likes: number;
       isLiked?: boolean;
     }>;
-  }>>([
-    {
-      id: 'c-1',
-      user: 'Tuấn Khang VIP',
-      avatarBg: '#E50914',
-      badge: 'VIP Pro',
-      text: 'Phim chiếu rạp bản này nét thực sự, âm thanh 5.1 nghe cực đã tai! Đoạn kết quá xúc động.',
-      time: '25 phút trước',
-      likes: 42,
-      isLiked: false,
-      replies: [
-        {
-          id: 'r-1-1',
-          user: 'Hải Đăng',
-          avatarBg: '#007AFF',
-          text: 'Công nhận luôn bạn ơi, server 1 HLS load vèo vèo không giật một giây nào.',
-          time: '12 phút trước',
-          likes: 15,
-          isLiked: false,
-        },
-      ],
-    },
-    {
-      id: 'c-2',
-      user: 'Mai Phương',
-      avatarBg: '#34C759',
-      badge: 'Fan Cứng',
-      text: 'Trấn Thành với dàn diễn viên diễn xuất đỉnh chóp, xem đi xem lại vẫn rớt nước mắt 🥺',
-      time: '1 giờ trước',
-      likes: 28,
-      isLiked: false,
-      replies: [],
-    },
-    {
-      id: 'c-3',
-      user: 'Thành Long',
-      avatarBg: '#FF9500',
-      badge: 'Thành Viên',
-      text: 'Mọi người cho hỏi có tập sau chưa vậy? Hay là phim lẻ chiếu rạp trọn bộ vậy ạ?',
-      time: '3 giờ trước',
-      likes: 8,
-      isLiked: false,
-      replies: [
-        {
-          id: 'r-3-1',
-          user: 'LockX Admin',
-          avatarBg: '#AF52DE',
-          text: 'Phim điện ảnh chiếu rạp trọn bộ 1 tập Full HD 1080p nha bạn!',
-          time: '2 giờ trước',
-          likes: 19,
-          isLiked: true,
-        },
-      ],
-    },
-  ]);
+  }>>([]);
+  const [isHeaderMenuOpen, setIsHeaderMenuOpen] = useState<boolean>(false);
+  const [expandedMenuSection, setExpandedMenuSection] = useState<'watch' | 'info' | 'contact' | null>('watch');
+
+  useEffect(() => {
+    AsyncStorage.getItem('cinema_real_movie_comments').then((raw) => {
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) setMovieComments(parsed);
+        } catch {}
+      }
+    }).catch(() => {});
+  }, []);
   const [commentInputText, setCommentInputText] = useState<string>('');
   const [replyingToComment, setReplyingToComment] = useState<{ id: string; user: string } | null>(null);
 
@@ -2918,16 +2878,24 @@ function CinemaApp() {
 
   // Gửi bình luận mới hoặc gửi trả lời bình luận
   const handleSendMovieComment = () => {
+    if (!isUserLoggedIn) {
+      triggerToast('Vui lòng đăng nhập tài khoản để bình luận!', 'Yêu Cầu Đăng Nhập', 'warning');
+      setShowVideoPreviewModal(false);
+      setActiveMainTab('profile');
+      return;
+    }
     if (!commentInputText.trim()) return;
     const textContent = commentInputText.trim();
+    const currentMovieKey = previewMovieItem?.code || previewMovieItem?.slug || previewVideoTitle;
+    const realAuthor = userProfileName || 'Thành Viên CineFree';
     if (replyingToComment) {
-      setMovieComments((prev) =>
-        prev.map((c) => {
+      setMovieComments((prev) => {
+        const next = prev.map((c) => {
           if (c.id === replyingToComment.id) {
             const newReply = {
               id: `rep-${Date.now()}`,
-              user: (typeof userProfile !== 'undefined' && ((userProfile as any)?.name || userProfile?.displayName)) || 'Bạn (VIP)',
-              avatarBg: '#E50914',
+              user: realAuthor,
+              avatarBg: themePalette.accent,
               text: textContent,
               time: 'Vừa xong',
               likes: 0,
@@ -2939,23 +2907,30 @@ function CinemaApp() {
             };
           }
           return c;
-        })
-      );
+        });
+        AsyncStorage.setItem('cinema_real_movie_comments', JSON.stringify(next)).catch(() => {});
+        return next;
+      });
       triggerToast(`Đã trả lời bình luận của @${replyingToComment.user}`, 'Bình Luận', 'success');
       setReplyingToComment(null);
     } else {
       const newComment = {
         id: `com-${Date.now()}`,
-        user: (typeof userProfile !== 'undefined' && ((userProfile as any)?.name || userProfile?.displayName)) || 'Bạn (VIP)',
-        avatarBg: '#E50914',
-        badge: 'VIP Pro',
+        movieKey: currentMovieKey,
+        user: realAuthor,
+        avatarBg: themePalette.accent,
+        badge: userProfileVipTier || 'Thành Viên',
         text: textContent,
         time: 'Vừa xong',
         likes: 0,
         isLiked: false,
         replies: [],
       };
-      setMovieComments((prev) => [newComment, ...prev]);
+      setMovieComments((prev) => {
+        const next = [newComment, ...prev];
+        AsyncStorage.setItem('cinema_real_movie_comments', JSON.stringify(next)).catch(() => {});
+        return next;
+      });
       triggerToast('Đã đăng bình luận thành công!', 'Bình Luận', 'success');
     }
     setCommentInputText('');
@@ -3270,9 +3245,238 @@ function CinemaApp() {
                   }}
                 />
               </TouchableOpacity>
+
+              {/* Icon Menu 3 Gạch kế bên Avatar User */}
+              <TouchableOpacity
+                activeOpacity={0.75}
+                onPress={() => setIsHeaderMenuOpen(true)}
+                style={{ padding: 4 }}
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              >
+                <Svg width={26} height={26} viewBox="0 0 24 24" fill="none">
+                  <SvgPath d="M4 6H20M4 12H20M4 18H20" stroke={isLight ? '#111116' : '#FFFFFF'} strokeWidth="2.6" strokeLinecap="round" />
+                </Svg>
+              </TouchableOpacity>
             </View>
           </View>
           )}
+
+          {/* MENU POPUP 3 GẠCH (CHỨC NĂNG XEM PHIM / THÔNG TIN APP / DEV / LIÊN HỆ) */}
+          <Modal visible={isHeaderMenuOpen} transparent animationType="fade" onRequestClose={() => setIsHeaderMenuOpen(false)}>
+            <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.72)', flexDirection: 'row', justifyContent: 'flex-end' }}>
+              <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={() => setIsHeaderMenuOpen(false)} />
+              <View
+                style={{
+                  width: '84%',
+                  maxWidth: 360,
+                  backgroundColor: themePalette.surface,
+                  borderLeftWidth: 1,
+                  borderLeftColor: themePalette.border,
+                  paddingTop: Platform.OS === 'web' ? 18 : 48,
+                  paddingHorizontal: 16,
+                  paddingBottom: 24,
+                }}
+              >
+                {/* Header Menu */}
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingBottom: 14, borderBottomWidth: 1, borderBottomColor: themePalette.border, marginBottom: 14 }}>
+                  <Image source={require('./assets/cinefree-logo.png')} style={{ width: 118, height: 34 }} resizeMode="contain" />
+                  <TouchableOpacity
+                    onPress={() => setIsHeaderMenuOpen(false)}
+                    style={{ width: 32, height: 32, borderRadius: 16, backgroundColor: themePalette.card, borderWidth: 1, borderColor: themePalette.border, justifyContent: 'center', alignItems: 'center' }}
+                  >
+                    <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                      <SvgPath d="M18 6L6 18M6 6L18 18" stroke={isLight ? '#000000' : '#FFFFFF'} strokeWidth="2.4" strokeLinecap="round" />
+                    </Svg>
+                  </TouchableOpacity>
+                </View>
+
+                <ScrollView showsVerticalScrollIndicator={false}>
+                  {/* SECTION CHA 1: CHỨC NĂNG XEM PHIM */}
+                  <View style={{ backgroundColor: themePalette.card, borderRadius: 16, borderWidth: 1, borderColor: themePalette.border, marginBottom: 12, overflow: 'hidden' }}>
+                    <TouchableOpacity
+                      activeOpacity={0.8}
+                      onPress={() => setExpandedMenuSection(expandedMenuSection === 'watch' ? null : 'watch')}
+                      style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 14 }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                        <View style={{ width: 32, height: 32, borderRadius: 10, backgroundColor: themePalette.accentSoft, justifyContent: 'center', alignItems: 'center' }}>
+                          <Svg width={16} height={16} viewBox="0 0 24 24" fill={themePalette.accent}>
+                            <SvgPolygon points="5,3 19,12 5,21" />
+                          </Svg>
+                        </View>
+                        <View>
+                          <Text style={{ fontSize: 13.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>Chức Năng Xem Phim</Text>
+                          <Text style={{ fontSize: 10.5, color: '#8E8E93' }}>Phòng xem chung, cào phim, bảng xếp hạng</Text>
+                        </View>
+                      </View>
+                      <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                        <SvgPath d={expandedMenuSection === 'watch' ? 'M6 15L12 9L18 15' : 'M6 9L12 15L18 9'} stroke="#8E8E93" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+                      </Svg>
+                    </TouchableOpacity>
+
+                    {expandedMenuSection === 'watch' && (
+                      <View style={{ borderTopWidth: 1, borderTopColor: themePalette.border, paddingHorizontal: 12, paddingVertical: 8, gap: 6 }}>
+                        {[
+                          {
+                            label: 'Tạo Phòng Xem Cùng Bạn Bè',
+                            sub: 'Xem chung đồng bộ & chat trực tiếp',
+                            onPress: () => {
+                              setIsHeaderMenuOpen(false);
+                              setShowCreateRoomModal(true);
+                            },
+                          },
+                          {
+                            label: 'Cào API & Trích Xuất Phim Mới',
+                            sub: 'PhimAPI, OPhim, NguonC tốc độ cao',
+                            onPress: () => {
+                              setIsHeaderMenuOpen(false);
+                              setActiveMainTab('search');
+                              setCinemaTab('search');
+                            },
+                          },
+                          {
+                            label: 'Biểu Đồ Bảng Xếp Hạng',
+                            sub: 'Top 3 cột & mốc thời gian',
+                            onPress: () => {
+                              setIsHeaderMenuOpen(false);
+                              setActiveMainTab('ranking');
+                            },
+                          },
+                          {
+                            label: 'Kho Phim Xem Sau & Lịch Sử',
+                            sub: `${watchLaterMovies.length} phim đã lưu`,
+                            onPress: () => {
+                              setIsHeaderMenuOpen(false);
+                              setActiveMainTab('search');
+                              setLibrarySubTab('watchLater');
+                            },
+                          },
+                        ].map((child, cIdx) => (
+                          <TouchableOpacity
+                            key={cIdx}
+                            activeOpacity={0.75}
+                            onPress={child.onPress}
+                            style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 9, paddingHorizontal: 10, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)' }}
+                          >
+                            <View style={{ flex: 1 }}>
+                              <Text style={{ fontSize: 12.5, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>{child.label}</Text>
+                              <Text style={{ fontSize: 10, color: '#8E8E93', marginTop: 1 }}>{child.sub}</Text>
+                            </View>
+                            <Svg width={14} height={14} viewBox="0 0 24 24" fill="none">
+                              <SvgPath d="M9 18L15 12L9 6" stroke={themePalette.accent} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+                            </Svg>
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                    )}
+                  </View>
+
+                  {/* SECTION CHA 2: THÔNG TIN APP & NHÀ PHÁT TRIỂN */}
+                  <View style={{ backgroundColor: themePalette.card, borderRadius: 16, borderWidth: 1, borderColor: themePalette.border, marginBottom: 12, overflow: 'hidden' }}>
+                    <TouchableOpacity
+                      activeOpacity={0.8}
+                      onPress={() => setExpandedMenuSection(expandedMenuSection === 'info' ? null : 'info')}
+                      style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 14 }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                        <View style={{ width: 32, height: 32, borderRadius: 10, backgroundColor: 'rgba(56, 189, 248, 0.16)', justifyContent: 'center', alignItems: 'center' }}>
+                          <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                            <SvgCircle cx="12" cy="12" r="10" stroke="#38BDF8" strokeWidth="2.2" />
+                            <SvgLine x1="12" y1="16" x2="12" y2="12" stroke="#38BDF8" strokeWidth="2.2" strokeLinecap="round" />
+                            <SvgCircle cx="12" cy="8" r="1.2" fill="#38BDF8" />
+                          </Svg>
+                        </View>
+                        <View>
+                          <Text style={{ fontSize: 13.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>Thông Tin App & Dev</Text>
+                          <Text style={{ fontSize: 10.5, color: '#8E8E93' }}>CineFree v2.0.3 • Giới thiệu & tác giả</Text>
+                        </View>
+                      </View>
+                      <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                        <SvgPath d={expandedMenuSection === 'info' ? 'M6 15L12 9L18 15' : 'M6 9L12 15L18 9'} stroke="#8E8E93" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+                      </Svg>
+                    </TouchableOpacity>
+
+                    {expandedMenuSection === 'info' && (
+                      <View style={{ borderTopWidth: 1, borderTopColor: themePalette.border, padding: 12, gap: 8 }}>
+                        <View style={{ padding: 10, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)' }}>
+                          <Text style={{ fontSize: 12, fontWeight: '900', color: themePalette.accent }}>Giới Thiệu CineFree</Text>
+                          <Text style={{ fontSize: 11, color: '#9CA3AF', marginTop: 4, lineHeight: 16 }}>
+                            CineFree (Holiday Edition v2.0.3) là ứng dụng xem phim trực tuyến đa nền tảng iOS/Android/Web hỗ trợ phát trực tiếp HLS (.m3u8), Trailer, 6 Theme theo mùa và phòng xem chung.
+                          </Text>
+                        </View>
+                        <View style={{ padding: 10, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)' }}>
+                          <Text style={{ fontSize: 12, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>Nhà Phát Triển (Dev)</Text>
+                          <Text style={{ fontSize: 11, color: '#9CA3AF', marginTop: 3 }}>
+                            Quang Tuấn Dev (@tuanquayhuok) • React Native, Expo iOS & Fullstack Streaming.
+                          </Text>
+                        </View>
+                      </View>
+                    )}
+                  </View>
+
+                  {/* SECTION CHA 3: LIÊN HỆ & HỖ TRỢ */}
+                  <View style={{ backgroundColor: themePalette.card, borderRadius: 16, borderWidth: 1, borderColor: themePalette.border, marginBottom: 14, overflow: 'hidden' }}>
+                    <TouchableOpacity
+                      activeOpacity={0.8}
+                      onPress={() => setExpandedMenuSection(expandedMenuSection === 'contact' ? null : 'contact')}
+                      style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 14 }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                        <View style={{ width: 32, height: 32, borderRadius: 10, backgroundColor: 'rgba(52, 199, 89, 0.16)', justifyContent: 'center', alignItems: 'center' }}>
+                          <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                            <SvgPath d="M4 4H20C21.1 4 22 4.9 22 6V18C22 19.1 21.1 20 20 20H4C2.9 20 2 19.1 2 18V6C2 4.9 2.9 4 4 4Z" stroke="#34C759" strokeWidth="2" />
+                            <SvgPath d="M22 6L12 13L2 6" stroke="#34C759" strokeWidth="2" strokeLinecap="round" />
+                          </Svg>
+                        </View>
+                        <View>
+                          <Text style={{ fontSize: 13.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>Liên Hệ & Hỗ Trợ</Text>
+                          <Text style={{ fontSize: 10.5, color: '#8E8E93' }}>GitHub, góp ý & báo lỗi hệ thống</Text>
+                        </View>
+                      </View>
+                      <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                        <SvgPath d={expandedMenuSection === 'contact' ? 'M6 15L12 9L18 15' : 'M6 9L12 15L18 9'} stroke="#8E8E93" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+                      </Svg>
+                    </TouchableOpacity>
+
+                    {expandedMenuSection === 'contact' && (
+                      <View style={{ borderTopWidth: 1, borderTopColor: themePalette.border, padding: 12, gap: 8 }}>
+                        <TouchableOpacity
+                          activeOpacity={0.75}
+                          onPress={() => Linking.openURL('https://github.com/tuanquayhuok/cinefreeapp').catch(() => {})}
+                          style={{ padding: 10, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)' }}
+                        >
+                          <Text style={{ fontSize: 12, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>GitHub Mã Nguồn</Text>
+                          <Text style={{ fontSize: 10.5, color: themePalette.accent, marginTop: 2 }}>github.com/tuanquayhuok/cinefreeapp</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          activeOpacity={0.75}
+                          onPress={() => {
+                            setIsHeaderMenuOpen(false);
+                            triggerToast('Liên hệ hỗ trợ: support@cinefree.app', 'Liên Hệ Dev', 'info');
+                          }}
+                          style={{ padding: 10, borderRadius: 10, backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.04)' }}
+                        >
+                          <Text style={{ fontSize: 12, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>Email Hỗ Trợ & Bản Quyền</Text>
+                          <Text style={{ fontSize: 10.5, color: '#8E8E93', marginTop: 2 }}>support@cinefree.app</Text>
+                        </TouchableOpacity>
+                      </View>
+                    )}
+                  </View>
+
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    onPress={() => {
+                      setIsHeaderMenuOpen(false);
+                      setActiveMainTab('settings');
+                    }}
+                    style={{ backgroundColor: themePalette.accentSoft, borderWidth: 1, borderColor: themePalette.accent, borderRadius: 14, paddingVertical: 12, alignItems: 'center' }}
+                  >
+                    <Text style={{ fontSize: 13, fontWeight: '900', color: themePalette.accent }}>Mở Cài Đặt Hệ Thống</Text>
+                  </TouchableOpacity>
+                </ScrollView>
+              </View>
+            </View>
+          </Modal>
 
           {/* THANH TAB PHÂN LOẠI TRANG CHỦ (NGAY DƯỚI HEADER - STYLE NOELFLIX) */}
           {activeMainTab === 'home' && (
@@ -8835,14 +9039,18 @@ function CinemaApp() {
                 )}
 
                 {/* TAB 3: BÌNH LUẬN & THẢO LUẬN (THÍCH & TRẢ LỜI BÌNH LUẬN) */}
-                {playerTab === 'comments' && (
+                {playerTab === 'comments' && (() => {
+                  const currentMovieKey = previewMovieItem?.code || previewMovieItem?.slug || previewVideoTitle;
+                  const visibleComments = movieComments.filter((c) => !c.movieKey || c.movieKey === currentMovieKey);
+                  const totalRealCount = visibleComments.reduce((acc, c) => acc + 1 + (c.replies ? c.replies.length : 0), 0);
+                  return (
                   <View style={{ gap: 14 }}>
                     {/* Header thông tin bình luận */}
                     <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
                       <Text style={{ fontSize: 14, fontWeight: '800', color: '#FFFFFF' }}>
-                        Bình Luận ({movieComments.reduce((acc, c) => acc + 1 + (c.replies ? c.replies.length : 0), 0)})
+                        Bình Luận ({totalRealCount})
                       </Text>
-                      <Text style={{ fontSize: 11, color: '#8E8E93' }}>Cộng đồng người xem LockX</Text>
+                      <Text style={{ fontSize: 11, color: '#8E8E93' }}>Bình luận thật từ thành viên CineFree</Text>
                     </View>
 
                     {/* Banner hiển thị khi đang Trả Lời một bình luận cụ thể */}
@@ -8869,49 +9077,92 @@ function CinemaApp() {
                       </View>
                     )}
 
-                    {/* Ô Nhập Bình Luận Mới / Trả Lời */}
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        backgroundColor: '#16161F',
-                        borderRadius: 12,
-                        paddingHorizontal: 12,
-                        paddingVertical: 6,
-                        borderWidth: 1,
-                        borderColor: 'rgba(255, 255, 255, 0.12)',
-                        gap: 8,
-                      }}
-                    >
-                      <TextInput
-                        style={{ flex: 1, color: '#FFFFFF', fontSize: 13, minHeight: 38, paddingVertical: 4 }}
-                        placeholder={replyingToComment ? `Trả lời @${replyingToComment.user}...` : 'Viết cảm nghĩ về bộ phim...'}
-                        placeholderTextColor="#71717A"
-                        value={commentInputText}
-                        onChangeText={setCommentInputText}
-                        multiline
-                      />
-                      <TouchableOpacity
-                        activeOpacity={0.8}
-                        onPress={handleSendMovieComment}
+                    {/* Yêu cầu đăng nhập nếu chưa đăng nhập */}
+                    {!isUserLoggedIn ? (
+                      <View
                         style={{
-                          backgroundColor: commentInputText.trim() ? '#E50914' : 'rgba(255, 255, 255, 0.1)',
-                          width: 36,
-                          height: 36,
-                          borderRadius: 18,
-                          justifyContent: 'center',
+                          backgroundColor: '#16161F',
+                          borderRadius: 14,
+                          padding: 14,
+                          borderWidth: 1,
+                          borderColor: themePalette.accent,
+                          flexDirection: 'row',
                           alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
                         }}
                       >
-                        <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-                          <SvgPath d="M22 2L11 13M22 2L15 22L11 13M22 2L2 9L11 13" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-                        </Svg>
-                      </TouchableOpacity>
-                    </View>
+                        <View style={{ flex: 1 }}>
+                          <Text style={{ fontSize: 13, fontWeight: '800', color: '#FFFFFF' }}>
+                            Đăng nhập để bình luận phim
+                          </Text>
+                          <Text style={{ fontSize: 11, color: '#8E8E93', marginTop: 2 }}>
+                            Chỉ thành viên đã đăng nhập mới có thể viết & trả lời bình luận.
+                          </Text>
+                        </View>
+                        <TouchableOpacity
+                          activeOpacity={0.85}
+                          onPress={() => {
+                            setShowVideoPreviewModal(false);
+                            setActiveMainTab('profile');
+                            triggerToast('Vui lòng đăng nhập để bình luận phim!', 'Yêu Cầu Đăng Nhập', 'info');
+                          }}
+                          style={{ backgroundColor: themePalette.accent, paddingHorizontal: 14, paddingVertical: 9, borderRadius: 10 }}
+                        >
+                          <Text style={{ fontSize: 12, fontWeight: '900', color: '#FFFFFF' }}>Đăng Nhập</Text>
+                        </TouchableOpacity>
+                      </View>
+                    ) : (
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          backgroundColor: '#16161F',
+                          borderRadius: 12,
+                          paddingHorizontal: 12,
+                          paddingVertical: 6,
+                          borderWidth: 1,
+                          borderColor: 'rgba(255, 255, 255, 0.12)',
+                          gap: 8,
+                        }}
+                      >
+                        <TextInput
+                          style={{ flex: 1, color: '#FFFFFF', fontSize: 13, minHeight: 38, paddingVertical: 4 }}
+                          placeholder={replyingToComment ? `Trả lời @${replyingToComment.user}...` : 'Viết cảm nghĩ thật về bộ phim...'}
+                          placeholderTextColor="#71717A"
+                          value={commentInputText}
+                          onChangeText={setCommentInputText}
+                          multiline
+                        />
+                        <TouchableOpacity
+                          activeOpacity={0.8}
+                          onPress={handleSendMovieComment}
+                          style={{
+                            backgroundColor: commentInputText.trim() ? themePalette.accent : 'rgba(255, 255, 255, 0.1)',
+                            width: 36,
+                            height: 36,
+                            borderRadius: 18,
+                            justifyContent: 'center',
+                            alignItems: 'center',
+                          }}
+                        >
+                          <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                            <SvgPath d="M22 2L11 13M22 2L15 22L11 13M22 2L2 9L11 13" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                          </Svg>
+                        </TouchableOpacity>
+                      </View>
+                    )}
 
-                    {/* Danh Sách Bình Luận & Trả Lời */}
+                    {/* Danh Sách Bình Luận Thật */}
+                    {visibleComments.length === 0 ? (
+                      <View style={{ paddingVertical: 24, alignItems: 'center', backgroundColor: '#121217', borderRadius: 12, borderWidth: 1, borderColor: 'rgba(255,255,255,0.06)' }}>
+                        <Text style={{ fontSize: 12.5, fontWeight: '700', color: '#8E8E93' }}>
+                          Chưa có bình luận nào cho phim này.
+                        </Text>
+                      </View>
+                    ) : (
                     <View style={{ gap: 12 }}>
-                      {movieComments.map((comment) => (
+                      {visibleComments.map((comment) => (
                         <View
                           key={comment.id}
                           style={{
@@ -9046,8 +9297,10 @@ function CinemaApp() {
                         </View>
                       ))}
                     </View>
+                    )}
                   </View>
-                )}
+                  );
+                })()}
               </View>
 
               {/* ── FOOTER — THÔNG TIN APP, DEV & PHIM CHI TIẾT ── */}
