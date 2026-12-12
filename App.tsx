@@ -233,6 +233,19 @@ function CinemaApp() {
   const [watchRoomMovieSearch, setWatchRoomMovieSearch] = useState<string>('');
   const [watchRoomFloatingReactions, setWatchRoomFloatingReactions] = useState<Array<{ id: string; emoji: string; user: string }>>([]);
   const [watchRoomPeerTyping, setWatchRoomPeerTyping] = useState<string>('');
+  const [watchRoomHasPickedMovie, setWatchRoomHasPickedMovie] = useState<boolean>(false);
+  const [watchRoomPasswordInput, setWatchRoomPasswordInput] = useState<string>('');
+  const [watchRoomJoinPasswordInput, setWatchRoomJoinPasswordInput] = useState<string>('');
+  const [watchRoomSearchQuery, setWatchRoomSearchQuery] = useState<string>('');
+  const [watchRoomPublicList, setWatchRoomPublicList] = useState<Array<{
+    code: string;
+    roomName: string;
+    hostName: string;
+    hasPassword: boolean;
+    password?: string;
+    movie: any;
+    memberCount: number;
+  }>>([]);
   const watchRoomWsRef = useRef<WebSocket | null>(null);
   const watchRoomBcRef = useRef<any>(null);
   const watchRoomClientId = useRef<string>(`u_${Math.random().toString(36).slice(2, 9)}`).current;
@@ -3049,7 +3062,8 @@ function CinemaApp() {
         readyMovie.embedUrl = detail.episodes[0].embed || '';
       }
     }
-    setWatchRoomSelectedMovie((prev: any) => prev || readyMovie);
+    setWatchRoomSelectedMovie(readyMovie);
+    setWatchRoomHasPickedMovie(true);
     setWatchRoomQueue((prev) => {
       const exists = prev.some((p) => (p.code || p.title) === (readyMovie.code || readyMovie.title));
       const next = exists ? prev : [...prev, readyMovie];
@@ -3158,22 +3172,39 @@ function CinemaApp() {
     };
     const finalQueue = watchRoomQueue.length > 0 ? watchRoomQueue : [normalizedMain];
     setWatchRoomQueue(finalQueue);
+    const roomPw = watchRoomPasswordInput.trim();
+    const finalRoomName = watchRoomNameInput.trim() || `Phòng ${normalizedMain.title}`;
     const roomPayload = {
       type: 'ROOM_INIT',
+      roomName: finalRoomName,
       hostName: hostAuthor,
       hostReady: false,
+      hasPassword: !!roomPw,
+      password: roomPw,
       movie: normalizedMain,
       queue: finalQueue,
     };
+    setWatchRoomPublicList((prev) => [
+      {
+        code: newCode,
+        roomName: finalRoomName,
+        hostName: hostAuthor,
+        hasPassword: !!roomPw,
+        password: roomPw,
+        movie: normalizedMain,
+        memberCount: 1,
+      },
+      ...prev.filter((r) => r.code !== newCode),
+    ]);
     AsyncStorage.setItem(`cinefree_wp_local_${newCode}`, JSON.stringify(roomPayload)).catch(() => {});
     publishWatchPartyEvent(newCode, roomPayload);
     setWatchRoomStep('room');
     setWatchRoomIsJoining(false);
-    triggerToast(`Đã tạo phòng mã ${newCode}!`, 'Phòng Xem Chung', 'success');
+    triggerToast(`Đã tạo phòng "${finalRoomName}" (Mã: ${newCode})!`, 'Phòng Xem Chung', 'success');
   };
 
-  const handleJoinWatchPartyRoom = async () => {
-    const cleanCode = watchRoomJoinInput.replace(/\D/g, '').trim();
+  const handleJoinWatchPartyRoom = async (overrideCode?: string, overridePassword?: string) => {
+    const cleanCode = (overrideCode ?? watchRoomJoinInput).replace(/\D/g, '').trim();
     if (cleanCode.length !== 6) {
       triggerToast('Vui lòng nhập đủ 6 chữ số mã phòng!', 'Mã Phòng Không Hợp Lệ', 'warning');
       return;
@@ -3207,9 +3238,31 @@ function CinemaApp() {
       } catch {}
     }
 
+    if (!foundInit) {
+      const pubMatch = watchRoomPublicList.find((r) => r.code === cleanCode);
+      if (pubMatch) {
+        foundInit = {
+          roomName: pubMatch.roomName,
+          hostName: pubMatch.hostName,
+          hostReady: false,
+          hasPassword: pubMatch.hasPassword,
+          password: pubMatch.password || '',
+          movie: pubMatch.movie,
+          queue: [pubMatch.movie],
+        };
+      }
+    }
+
     if (!foundInit || !foundInit.movie) {
       setWatchRoomIsJoining(false);
       triggerToast(`Không tìm thấy phòng có mã ${cleanCode} hoặc phòng đã đóng!`, 'Không Tìm Thấy Phòng', 'warning');
+      return;
+    }
+
+    const enteredPw = (overridePassword ?? watchRoomJoinPasswordInput).trim();
+    if (foundInit.password && foundInit.password !== enteredPw) {
+      setWatchRoomIsJoining(false);
+      triggerToast('Phòng này có mật khẩu! Vui lòng nhập đúng mật khẩu phòng.', 'Sai Mật Khẩu Phòng', 'warning');
       return;
     }
 
@@ -3217,6 +3270,7 @@ function CinemaApp() {
     setWatchRoomCode(cleanCode);
     setWatchRoomRole('guest');
     setWatchRoomSelectedMovie(foundInit.movie);
+    if (Array.isArray(foundInit.queue)) setWatchRoomQueue(foundInit.queue);
     setWatchRoomHostName(foundInit.hostName || 'Chủ Phòng');
     setWatchRoomHostReady(!!foundInit.hostReady);
     setWatchRoomGuestName(guestAuthor);
@@ -6811,11 +6865,11 @@ function CinemaApp() {
 
           {watchRoomStep === 'lobby' ? (
             <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
-              {/* Tabs Tạo Phòng / Nhập Code 6 Số */}
+              {/* Tabs Tạo Phòng / Tham Gia Phòng */}
               <View style={{ flexDirection: 'row', backgroundColor: themePalette.card, borderRadius: 14, padding: 4, borderWidth: 1, borderColor: themePalette.border, marginBottom: 16, gap: 4 }}>
                 {[
-                  { key: 'create', label: 'Tạo Phòng Mới (Ra Mã 6 Số)' },
-                  { key: 'join', label: 'Nhập Mã 6 Số Vào Phòng' },
+                  { key: 'create', label: 'Tạo Phòng Mới' },
+                  { key: 'join', label: 'Tham Gia Phòng' },
                 ].map((tb) => {
                   const act = watchRoomLobbyTab === tb.key;
                   return (
@@ -6825,7 +6879,7 @@ function CinemaApp() {
                       onPress={() => setWatchRoomLobbyTab(tb.key as any)}
                       style={{ flex: 1, paddingVertical: 10, borderRadius: 10, backgroundColor: act ? themePalette.accent : 'transparent', alignItems: 'center' }}
                     >
-                      <Text style={{ fontSize: 11.5, fontWeight: '800', color: act ? '#FFFFFF' : '#8E8E93' }}>{tb.label}</Text>
+                      <Text style={{ fontSize: 12, fontWeight: '800', color: act ? '#FFFFFF' : '#8E8E93' }}>{tb.label}</Text>
                     </TouchableOpacity>
                   );
                 })}
@@ -6845,90 +6899,134 @@ function CinemaApp() {
                       <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
                         <SvgPath d="M12 5V19M5 12H19" stroke={themePalette.accent} strokeWidth="2.6" strokeLinecap="round" />
                       </Svg>
-                      <Text style={{ fontSize: 11, fontWeight: '900', color: themePalette.accent }}>Thêm Phim</Text>
+                      <Text style={{ fontSize: 11, fontWeight: '900', color: themePalette.accent }}>Thêm Phim ({allCatalogMovies.length})</Text>
                     </TouchableOpacity>
                   </View>
 
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10, marginBottom: 12 }}>
-                    {allCatalogMovies.slice(0, 12).map((mv: any, mIdx: number) => {
-                      const activeMv = (watchRoomSelectedMovie?.code || allCatalogMovies[0]?.code) === mv.code;
-                      const inQueue = watchRoomQueue.some((q) => (q.code || q.title) === (mv.code || mv.title));
-                      return (
-                        <View
-                          key={`wp-mv-${mIdx}-${mv.code}`}
-                          style={{
-                            width: 108,
-                            borderRadius: 12,
-                            overflow: 'hidden',
-                            borderWidth: activeMv ? 2 : 1,
-                            borderColor: activeMv ? themePalette.accent : themePalette.border,
-                            backgroundColor: isLight ? '#F2F2F7' : '#09090E',
-                            position: 'relative',
-                          }}
-                        >
-                          <TouchableOpacity activeOpacity={0.85} onPress={() => setWatchRoomSelectedMovie(mv)}>
-                            <Image source={{ uri: getCinemaMovieImage(mv) }} style={{ width: '100%', height: 138 }} resizeMode="cover" />
-                            <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF', padding: 6 }}>
-                              {mv.title}
-                            </Text>
-                          </TouchableOpacity>
-                          {/* Nút dấu cộng + thêm vào hàng đợi phòng */}
+                  {watchRoomHasPickedMovie && watchRoomSelectedMovie ? (
+                    /* Đã chọn xong phim -> Hiện poster phim đó và ẩn các lựa chọn */
+                    <View style={{ flexDirection: 'row', gap: 14, backgroundColor: isLight ? '#F2F2F7' : '#0B0B10', borderRadius: 16, padding: 12, borderWidth: 1.5, borderColor: themePalette.accent, marginBottom: 14, alignItems: 'center' }}>
+                      <Image
+                        source={{ uri: getCinemaMovieImage(watchRoomSelectedMovie) }}
+                        style={{ width: 88, height: 124, borderRadius: 12, backgroundColor: '#050507' }}
+                        resizeMode="cover"
+                      />
+                      <View style={{ flex: 1, gap: 6 }}>
+                        <View style={{ alignSelf: 'flex-start', backgroundColor: themePalette.accent, paddingHorizontal: 8, paddingVertical: 2.5, borderRadius: 6 }}>
+                          <Text style={{ fontSize: 9.5, fontWeight: '900', color: '#FFFFFF' }}>ĐÃ CHỌN PHIM PHÁT</Text>
+                        </View>
+                        <Text numberOfLines={2} style={{ fontSize: 15, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>
+                          {watchRoomSelectedMovie.title}
+                        </Text>
+                        <Text style={{ fontSize: 11, color: '#8E8E93', fontWeight: '700' }}>
+                          {watchRoomSelectedMovie.year || '2025'} • {watchRoomSelectedMovie.duration || 'Full HD'}
+                        </Text>
+                        <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
                           <TouchableOpacity
-                            activeOpacity={0.85}
-                            onPress={() => handleAddMovieToWatchRoom(mv)}
-                            style={{
-                              position: 'absolute',
-                              top: 6,
-                              right: 6,
-                              width: 26,
-                              height: 26,
-                              borderRadius: 13,
-                              backgroundColor: inQueue ? '#16A34A' : 'rgba(0,0,0,0.72)',
-                              borderWidth: 1,
-                              borderColor: 'rgba(255,255,255,0.3)',
-                              justifyContent: 'center',
-                              alignItems: 'center',
-                            }}
+                            activeOpacity={0.8}
+                            onPress={() => setWatchRoomHasPickedMovie(false)}
+                            style={{ paddingHorizontal: 11, paddingVertical: 6, borderRadius: 9, backgroundColor: themePalette.card, borderWidth: 1, borderColor: themePalette.border }}
                           >
-                            <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
-                              {inQueue ? (
-                                <SvgPath d="M20 6L9 17L4 12" stroke="#FFFFFF" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-                              ) : (
-                                <SvgPath d="M12 5V19M5 12H19" stroke="#FFFFFF" strokeWidth="2.5" strokeLinecap="round" />
-                              )}
-                            </Svg>
+                            <Text style={{ fontSize: 11, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>Đổi Phim</Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            activeOpacity={0.8}
+                            onPress={() => setShowWatchRoomAddMovieModal(true)}
+                            style={{ paddingHorizontal: 11, paddingVertical: 6, borderRadius: 9, backgroundColor: themePalette.accentSoft, borderWidth: 1, borderColor: themePalette.accent }}
+                          >
+                            <Text style={{ fontSize: 11, fontWeight: '800', color: themePalette.accent }}>+ Thêm Nữa</Text>
                           </TouchableOpacity>
                         </View>
-                      );
-                    })}
-
-                    {/* Card dấu cộng + Thêm Phim Khác */}
-                    <TouchableOpacity
-                      activeOpacity={0.85}
-                      onPress={() => setShowWatchRoomAddMovieModal(true)}
-                      style={{
-                        width: 106,
-                        height: 168,
-                        borderRadius: 12,
-                        borderWidth: 1.5,
-                        borderStyle: 'dashed',
-                        borderColor: themePalette.accent,
-                        backgroundColor: themePalette.accentSoft,
-                        justifyContent: 'center',
-                        alignItems: 'center',
-                        gap: 6,
-                      }}
-                    >
-                      <View style={{ width: 38, height: 38, borderRadius: 19, backgroundColor: themePalette.accent, justifyContent: 'center', alignItems: 'center' }}>
-                        <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
-                          <SvgPath d="M12 5V19M5 12H19" stroke="#FFFFFF" strokeWidth="2.6" strokeLinecap="round" />
-                        </Svg>
                       </View>
-                      <Text style={{ fontSize: 11, fontWeight: '900', color: themePalette.accent, textAlign: 'center', paddingHorizontal: 6 }}>
-                        Thêm Phim Nữa
-                      </Text>
-                    </TouchableOpacity>
-                  </ScrollView>
+                    </View>
+                  ) : (
+                    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10, marginBottom: 12 }}>
+                      {allCatalogMovies.slice(0, 12).map((mv: any, mIdx: number) => {
+                        const activeMv = (watchRoomSelectedMovie?.code || allCatalogMovies[0]?.code) === mv.code;
+                        const inQueue = watchRoomQueue.some((q) => (q.code || q.title) === (mv.code || mv.title));
+                        return (
+                          <View
+                            key={`wp-mv-${mIdx}-${mv.code}`}
+                            style={{
+                              width: 108,
+                              borderRadius: 12,
+                              overflow: 'hidden',
+                              borderWidth: activeMv ? 2 : 1,
+                              borderColor: activeMv ? themePalette.accent : themePalette.border,
+                              backgroundColor: isLight ? '#F2F2F7' : '#09090E',
+                              position: 'relative',
+                            }}
+                          >
+                            <TouchableOpacity
+                              activeOpacity={0.85}
+                              onPress={() => {
+                                setWatchRoomSelectedMovie(mv);
+                                setWatchRoomHasPickedMovie(true);
+                              }}
+                            >
+                              <Image source={{ uri: getCinemaMovieImage(mv) }} style={{ width: '100%', height: 138 }} resizeMode="cover" />
+                              <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF', padding: 6 }}>
+                                {mv.title}
+                              </Text>
+                            </TouchableOpacity>
+                            {/* Nút dấu cộng + thêm vào hàng đợi phòng */}
+                            <TouchableOpacity
+                              activeOpacity={0.85}
+                              onPress={() => handleAddMovieToWatchRoom(mv)}
+                              style={{
+                                position: 'absolute',
+                                top: 6,
+                                right: 6,
+                                width: 26,
+                                height: 26,
+                                borderRadius: 13,
+                                backgroundColor: inQueue ? '#16A34A' : 'rgba(0,0,0,0.72)',
+                                borderWidth: 1,
+                                borderColor: 'rgba(255,255,255,0.3)',
+                                justifyContent: 'center',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
+                                {inQueue ? (
+                                  <SvgPath d="M20 6L9 17L4 12" stroke="#FFFFFF" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+                                ) : (
+                                  <SvgPath d="M12 5V19M5 12H19" stroke="#FFFFFF" strokeWidth="2.5" strokeLinecap="round" />
+                                )}
+                              </Svg>
+                            </TouchableOpacity>
+                          </View>
+                        );
+                      })}
+
+                      {/* Card dấu cộng + Thêm Phim Khác */}
+                      <TouchableOpacity
+                        activeOpacity={0.85}
+                        onPress={() => setShowWatchRoomAddMovieModal(true)}
+                        style={{
+                          width: 106,
+                          height: 168,
+                          borderRadius: 12,
+                          borderWidth: 1.5,
+                          borderStyle: 'dashed',
+                          borderColor: themePalette.accent,
+                          backgroundColor: themePalette.accentSoft,
+                          justifyContent: 'center',
+                          alignItems: 'center',
+                          gap: 6,
+                        }}
+                      >
+                        <View style={{ width: 38, height: 38, borderRadius: 19, backgroundColor: themePalette.accent, justifyContent: 'center', alignItems: 'center' }}>
+                          <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+                            <SvgPath d="M12 5V19M5 12H19" stroke="#FFFFFF" strokeWidth="2.6" strokeLinecap="round" />
+                          </Svg>
+                        </View>
+                        <Text style={{ fontSize: 11, fontWeight: '900', color: themePalette.accent, textAlign: 'center', paddingHorizontal: 6 }}>
+                          Xem Tất Cả ({allCatalogMovies.length})
+                        </Text>
+                      </TouchableOpacity>
+                    </ScrollView>
+                  )}
 
                   {watchRoomQueue.length > 0 && (
                     <View style={{ marginBottom: 14 }}>
@@ -6965,6 +7063,28 @@ function CinemaApp() {
                       paddingVertical: 11,
                       color: isLight ? '#000000' : '#FFFFFF',
                       fontSize: 13,
+                      marginBottom: 14,
+                    }}
+                  />
+
+                  <Text style={{ fontSize: 12, fontWeight: '900', color: '#8E8E93', letterSpacing: 0.6, marginBottom: 8 }}>
+                    3. MẬT KHẨU PHÒNG (TÙY CHỌN)
+                  </Text>
+                  <TextInput
+                    value={watchRoomPasswordInput}
+                    onChangeText={setWatchRoomPasswordInput}
+                    placeholder="Để trống nếu là phòng công khai..."
+                    placeholderTextColor="#71717A"
+                    secureTextEntry
+                    style={{
+                      backgroundColor: isLight ? '#F2F2F7' : '#0C0C12',
+                      borderWidth: 1,
+                      borderColor: themePalette.border,
+                      borderRadius: 12,
+                      paddingHorizontal: 14,
+                      paddingVertical: 11,
+                      color: isLight ? '#000000' : '#FFFFFF',
+                      fontSize: 13,
                       marginBottom: 16,
                     }}
                   />
@@ -6985,58 +7105,185 @@ function CinemaApp() {
                   >
                     {watchRoomIsJoining && <ActivityIndicator size="small" color="#FFFFFF" />}
                     <Text style={{ fontSize: 14, fontWeight: '900', color: '#FFFFFF' }}>
-                      TẠO PHÒNG & LẤY MÃ 6 SỐ
+                      TẠO PHÒNG NGAY
                     </Text>
                   </TouchableOpacity>
                 </View>
               ) : (
-                <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 18, borderWidth: 1, borderColor: themePalette.border }}>
-                  <Text style={{ fontSize: 15, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', textAlign: 'center', marginBottom: 6 }}>
-                    Nhập Mã Phòng 6 Chữ Số
-                  </Text>
-                  <Text style={{ fontSize: 12, color: '#8E8E93', textAlign: 'center', marginBottom: 16 }}>
-                    Nhập mã 6 số do chủ phòng gửi để đồng bộ xem phim trực tiếp không delay.
-                  </Text>
-                  <TextInput
-                    value={watchRoomJoinInput}
-                    onChangeText={(t) => setWatchRoomJoinInput(t.replace(/\D/g, '').slice(0, 6))}
-                    placeholder="000000"
-                    placeholderTextColor="#52525B"
-                    keyboardType="number-pad"
-                    maxLength={6}
-                    style={{
-                      backgroundColor: isLight ? '#F2F2F7' : '#09090D',
-                      borderWidth: 1.5,
-                      borderColor: themePalette.accent,
-                      borderRadius: 16,
-                      paddingVertical: 14,
-                      textAlign: 'center',
-                      fontSize: 28,
-                      fontWeight: '900',
-                      letterSpacing: 10,
-                      color: isLight ? '#000000' : '#FFFFFF',
-                      marginBottom: 16,
-                    }}
-                  />
-                  <TouchableOpacity
-                    activeOpacity={0.85}
-                    disabled={watchRoomIsJoining}
-                    onPress={handleJoinWatchPartyRoom}
-                    style={{
-                      backgroundColor: themePalette.accent,
-                      paddingVertical: 14,
-                      borderRadius: 14,
-                      alignItems: 'center',
-                      flexDirection: 'row',
-                      justifyContent: 'center',
-                      gap: 8,
-                    }}
-                  >
-                    {watchRoomIsJoining && <ActivityIndicator size="small" color="#FFFFFF" />}
-                    <Text style={{ fontSize: 14, fontWeight: '900', color: '#FFFFFF' }}>
-                      VÀO PHÒNG NGAY
+                <View style={{ gap: 14 }}>
+                  {/* A. THAM GIA BẰNG MÃ CODE */}
+                  <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border }}>
+                    <Text style={{ fontSize: 14.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', marginBottom: 4 }}>
+                      Tham Gia Bằng Mã Phòng
                     </Text>
-                  </TouchableOpacity>
+                    <Text style={{ fontSize: 11.5, color: '#8E8E93', marginBottom: 12 }}>
+                      Nhập mã phòng (6 số) và mật khẩu nếu phòng có khóa riêng tư.
+                    </Text>
+                    <TextInput
+                      value={watchRoomJoinInput}
+                      onChangeText={(t) => setWatchRoomJoinInput(t.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="Nhập mã 6 số (VD: 482910)"
+                      placeholderTextColor="#52525B"
+                      keyboardType="number-pad"
+                      maxLength={6}
+                      style={{
+                        backgroundColor: isLight ? '#F2F2F7' : '#09090D',
+                        borderWidth: 1.5,
+                        borderColor: themePalette.accent,
+                        borderRadius: 14,
+                        paddingVertical: 12,
+                        textAlign: 'center',
+                        fontSize: 22,
+                        fontWeight: '900',
+                        letterSpacing: 6,
+                        color: isLight ? '#000000' : '#FFFFFF',
+                        marginBottom: 10,
+                      }}
+                    />
+                    <TextInput
+                      value={watchRoomJoinPasswordInput}
+                      onChangeText={setWatchRoomJoinPasswordInput}
+                      placeholder="Mật khẩu phòng (bỏ trống nếu công khai)"
+                      placeholderTextColor="#71717A"
+                      secureTextEntry
+                      style={{
+                        backgroundColor: isLight ? '#F2F2F7' : '#09090D',
+                        borderWidth: 1,
+                        borderColor: themePalette.border,
+                        borderRadius: 12,
+                        paddingHorizontal: 14,
+                        paddingVertical: 10,
+                        color: isLight ? '#000000' : '#FFFFFF',
+                        fontSize: 12.5,
+                        marginBottom: 12,
+                      }}
+                    />
+                    <TouchableOpacity
+                      activeOpacity={0.85}
+                      disabled={watchRoomIsJoining}
+                      onPress={() => handleJoinWatchPartyRoom()}
+                      style={{
+                        backgroundColor: themePalette.accent,
+                        paddingVertical: 13,
+                        borderRadius: 12,
+                        alignItems: 'center',
+                        flexDirection: 'row',
+                        justifyContent: 'center',
+                        gap: 8,
+                      }}
+                    >
+                      {watchRoomIsJoining && <ActivityIndicator size="small" color="#FFFFFF" />}
+                      <Text style={{ fontSize: 13.5, fontWeight: '900', color: '#FFFFFF' }}>
+                        THAM GIA PHÒNG BẰNG CODE
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  {/* B. TÌM KIẾM & DANH SÁCH PHÒNG HIỆN CÓ */}
+                  <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border }}>
+                    <Text style={{ fontSize: 14.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', marginBottom: 10 }}>
+                      Phòng Hiện Có ({watchRoomPublicList.length + cinemaRooms.length})
+                    </Text>
+                    <TextInput
+                      value={watchRoomSearchQuery}
+                      onChangeText={setWatchRoomSearchQuery}
+                      placeholder="Tìm kiếm tên phòng, tên phim hoặc mã phòng..."
+                      placeholderTextColor="#71717A"
+                      style={{
+                        backgroundColor: isLight ? '#F2F2F7' : '#09090D',
+                        borderWidth: 1,
+                        borderColor: themePalette.border,
+                        borderRadius: 12,
+                        paddingHorizontal: 14,
+                        paddingVertical: 10,
+                        color: isLight ? '#000000' : '#FFFFFF',
+                        fontSize: 12.5,
+                        marginBottom: 12,
+                      }}
+                    />
+
+                    {(() => {
+                      const combinedRooms = [
+                        ...watchRoomPublicList,
+                        ...cinemaRooms.map((cr, idx) => ({
+                          code: String(100100 + idx),
+                          roomName: cr.name,
+                          hostName: cr.hostName,
+                          hasPassword: false,
+                          password: '',
+                          movie: allCatalogMovies.find((m: any) => m.title.toLowerCase().includes(cr.movieTitle.toLowerCase())) || allCatalogMovies[idx % allCatalogMovies.length],
+                          memberCount: cr.memberCount,
+                        })),
+                      ].filter((rm) => {
+                        if (!watchRoomSearchQuery.trim()) return true;
+                        const q = watchRoomSearchQuery.trim().toLowerCase();
+                        return (
+                          rm.roomName.toLowerCase().includes(q) ||
+                          rm.code.includes(q) ||
+                          (rm.movie?.title || '').toLowerCase().includes(q) ||
+                          rm.hostName.toLowerCase().includes(q)
+                        );
+                      });
+
+                      return combinedRooms.length === 0 ? (
+                        <Text style={{ fontSize: 12, color: '#8E8E93', textAlign: 'center', paddingVertical: 16 }}>
+                          Không tìm thấy phòng phù hợp.
+                        </Text>
+                      ) : (
+                        <View style={{ gap: 10 }}>
+                          {combinedRooms.map((rm, rIdx) => (
+                            <View
+                              key={`pub-rm-${rm.code}-${rIdx}`}
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                gap: 12,
+                                padding: 10,
+                                borderRadius: 14,
+                                backgroundColor: isLight ? '#F2F2F7' : '#0D0D14',
+                                borderWidth: 1,
+                                borderColor: themePalette.border,
+                              }}
+                            >
+                              <Image
+                                source={{ uri: getCinemaMovieImage(rm.movie) }}
+                                style={{ width: 52, height: 72, borderRadius: 8, backgroundColor: '#050507' }}
+                                resizeMode="cover"
+                              />
+                              <View style={{ flex: 1 }}>
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                  <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', flexShrink: 1 }}>
+                                    {rm.roomName}
+                                  </Text>
+                                  <View style={{ backgroundColor: rm.hasPassword ? 'rgba(245, 158, 11, 0.16)' : 'rgba(48, 209, 88, 0.16)', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5 }}>
+                                    <Text style={{ fontSize: 9, fontWeight: '800', color: rm.hasPassword ? '#F59E0B' : '#30D158' }}>
+                                      {rm.hasPassword ? 'Có MK' : 'Công khai'}
+                                    </Text>
+                                  </View>
+                                </View>
+                                <Text numberOfLines={1} style={{ fontSize: 11, color: themePalette.accent, fontWeight: '700', marginTop: 2 }}>
+                                  Phim: {rm.movie?.title || 'Đang chiếu'}
+                                </Text>
+                                <Text style={{ fontSize: 10.5, color: '#8E8E93', marginTop: 2 }}>
+                                  Mã: #{rm.code} • Host: {rm.hostName} • {rm.memberCount} người
+                                </Text>
+                              </View>
+                              <TouchableOpacity
+                                activeOpacity={0.85}
+                                onPress={() => {
+                                  setWatchRoomJoinInput(rm.code);
+                                  handleJoinWatchPartyRoom(rm.code);
+                                }}
+                                style={{ backgroundColor: themePalette.accent, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10 }}
+                              >
+                                <Text style={{ fontSize: 11.5, fontWeight: '900', color: '#FFFFFF' }}>Vào</Text>
+                              </TouchableOpacity>
+                            </View>
+                          ))}
+                        </View>
+                      );
+                    })()}
+                  </View>
                 </View>
               )}
             </ScrollView>
@@ -7371,28 +7618,37 @@ function CinemaApp() {
                     marginBottom: 12,
                   }}
                 />
-                <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingBottom: 20 }}>
-                  {allCatalogMovies
-                    .filter((m: any) => !watchRoomMovieSearch.trim() || String(m.title || '').toLowerCase().includes(watchRoomMovieSearch.trim().toLowerCase()))
-                    .slice(0, 30)
-                    .map((mv: any, idx: number) => (
-                      <TouchableOpacity
-                        key={`add-wp-${idx}-${mv.code}`}
-                        activeOpacity={0.8}
-                        onPress={() => handleAddMovieToWatchRoom(mv)}
-                        style={{ flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: themePalette.card, padding: 10, borderRadius: 14, borderWidth: 1, borderColor: themePalette.border }}
-                      >
-                        <Image source={{ uri: getCinemaMovieImage(mv) }} style={{ width: 48, height: 66, borderRadius: 8 }} resizeMode="cover" />
-                        <View style={{ flex: 1 }}>
-                          <Text numberOfLines={1} style={{ fontSize: 13.5, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>{mv.title}</Text>
-                          <Text style={{ fontSize: 11, color: '#8E8E93', marginTop: 2 }}>{mv.year || '2025'} • {mv.duration || 'Full HD'}</Text>
-                        </View>
-                        <View style={{ backgroundColor: themePalette.accent, paddingHorizontal: 12, paddingVertical: 7, borderRadius: 10 }}>
-                          <Text style={{ fontSize: 11.5, fontWeight: '900', color: '#FFFFFF' }}>+ Thêm</Text>
-                        </View>
-                      </TouchableOpacity>
-                    ))}
-                </ScrollView>
+                {(() => {
+                  const matchedMovies = allCatalogMovies.filter(
+                    (m: any) => !watchRoomMovieSearch.trim() || String(m.title || '').toLowerCase().includes(watchRoomMovieSearch.trim().toLowerCase())
+                  );
+                  return (
+                    <>
+                      <Text style={{ fontSize: 11.5, fontWeight: '800', color: themePalette.accent, marginBottom: 10 }}>
+                        Hiện có {matchedMovies.length} / {allCatalogMovies.length} phim tìm được
+                      </Text>
+                      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingBottom: 20 }}>
+                        {matchedMovies.map((mv: any, idx: number) => (
+                          <TouchableOpacity
+                            key={`add-wp-${idx}-${mv.code}`}
+                            activeOpacity={0.8}
+                            onPress={() => handleAddMovieToWatchRoom(mv)}
+                            style={{ flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: themePalette.card, padding: 10, borderRadius: 14, borderWidth: 1, borderColor: themePalette.border }}
+                          >
+                            <Image source={{ uri: getCinemaMovieImage(mv) }} style={{ width: 48, height: 66, borderRadius: 8 }} resizeMode="cover" />
+                            <View style={{ flex: 1 }}>
+                              <Text numberOfLines={1} style={{ fontSize: 13.5, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>{mv.title}</Text>
+                              <Text style={{ fontSize: 11, color: '#8E8E93', marginTop: 2 }}>{mv.year || '2025'} • {mv.duration || 'Full HD'}</Text>
+                            </View>
+                            <View style={{ backgroundColor: themePalette.accent, paddingHorizontal: 12, paddingVertical: 7, borderRadius: 10 }}>
+                              <Text style={{ fontSize: 11.5, fontWeight: '900', color: '#FFFFFF' }}>+ Thêm</Text>
+                            </View>
+                          </TouchableOpacity>
+                        ))}
+                      </ScrollView>
+                    </>
+                  );
+                })()}
               </View>
             </View>
           </Modal>
