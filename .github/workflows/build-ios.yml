@@ -1,0 +1,184 @@
+name: Build iOS IPA
+
+# Build IPA KHÔNG cần ký (unsigned) -> cài qua TrollStore / Esign / Scarlet / Sideloadly.
+# Chạy: push lên main/master, hoặc vào tab Actions bấm "Run workflow".
+on:
+  push:
+    branches:
+      - main
+      - master
+      - action-build-ipa
+      - 'action*'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_OPTIONS: '--max-old-space-size=6144'
+  EXPO_NO_TELEMETRY: '1'
+  CI: '1'
+
+jobs:
+  build-ios:
+    name: 📱 Build CineFree iOS IPA
+    runs-on: macos-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+
+      - name: 🟢 Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 🔍 Toolchain info
+        run: |
+          node -v
+          npm -v
+          xcodebuild -version
+          sw_vers
+
+      - name: 📦 Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
+          else
+            npm install --legacy-peer-deps --no-audit --no-fund
+          fi
+
+      - name: 🔨 Generate native iOS project
+        run: |
+          npx expo prebuild --platform ios --clean --no-install
+          echo "export NODE_BINARY=$(which node)" > ios/.xcode.env.local
+          ls -la ios
+
+      - name: 📲 Install CocoaPods
+        run: |
+          cd ios
+          pod install --repo-update
+
+      - name: 🏗️ Build iOS app (unsigned)
+        id: build
+        run: |
+          set -o pipefail
+          cd ios
+          WORKSPACE=$(ls -d *.xcworkspace | head -1)
+          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+          echo "Workspace=$WORKSPACE Scheme=$SCHEME"
+
+          ARCHIVE="$RUNNER_TEMP/CineFree.xcarchive"
+          set +e
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_ENTITLEMENTS="" \
+            archive 2>&1 | tail -n 150
+          RC=${PIPESTATUS[0]}
+          set -e
+
+          APP_DIR=$(ls -d "$ARCHIVE/Products/Applications/"*.app 2>/dev/null | head -1 || true)
+
+          if [ "$RC" -ne 0 ] || [ -z "$APP_DIR" ]; then
+            echo "::warning::Archive thất bại (rc=$RC) — chuyển sang build trực tiếp."
+            xcodebuild \
+              -workspace "$WORKSPACE" \
+              -scheme "$SCHEME" \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$RUNNER_TEMP/dd" \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGN_ENTITLEMENTS="" \
+              build 2>&1 | tail -n 150
+            APP_DIR=$(ls -d "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/"*.app 2>/dev/null | head -1 || true)
+          fi
+
+          if [ -z "$APP_DIR" ] || [ ! -d "$APP_DIR" ]; then
+            echo "::error::Không tạo được file .app"
+            exit 1
+          fi
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          echo "✅ .app: $APP_DIR"
+          ls -la "$APP_DIR" | head -30
+
+      - name: 🧩 Ensure JS bundle
+        run: |
+          APP_DIR="${{ env.APP_DIR }}"
+          if [ ! -f "$APP_DIR/main.jsbundle" ] || [ ! -s "$APP_DIR/main.jsbundle" ]; then
+            echo "⚠️ Thiếu main.jsbundle — đang bundle JS..."
+            npx expo export:embed \
+              --platform ios \
+              --dev false \
+              --reset-cache \
+              --entry-file index.ts \
+              --bundle-output "$APP_DIR/main.jsbundle" \
+              --assets-dest "$APP_DIR" \
+              || npx react-native bundle \
+                   --platform ios \
+                   --dev false \
+                   --entry-file index.ts \
+                   --bundle-output "$APP_DIR/main.jsbundle" \
+                   --assets-dest "$APP_DIR"
+          fi
+          SIZE=$(stat -f%z "$APP_DIR/main.jsbundle" 2>/dev/null || echo 0)
+          echo "main.jsbundle = $SIZE bytes"
+          if [ "$SIZE" -lt 100000 ]; then
+            echo "::error::main.jsbundle rỗng/quá nhỏ — app sẽ trắng hình."
+            exit 1
+          fi
+
+      - name: 📦 Create IPA
+        run: |
+          APP_DIR="${{ env.APP_DIR }}"
+          codesign --force --deep --sign - "$APP_DIR" || true
+          rm -rf build/Payload build/CineFree.ipa
+          mkdir -p build/Payload
+          cp -r "$APP_DIR" build/Payload/
+          cd build
+          zip -qry CineFree.ipa Payload
+          rm -rf Payload
+          ls -lh CineFree.ipa
+
+      - name: 📤 Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineFree-IPA
+          path: build/CineFree.ipa
+          retention-days: 60
+          if-no-files-found: error
+
+      - name: 🚀 Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/action-build-ipa'
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "CineFree ${{ env.RELEASE_TAG }} — Bản cài trực tiếp (.IPA)"
+          body: |
+            ## 📱 CineFree iOS (bản sửa lỗi cào API + trình phát)
+
+            - Tải `CineFree.ipa` bên dưới, cài bằng TrollStore / Esign / Scarlet / Sideloadly / AltStore.
+            - **Đã sửa**: nguồn cào API chết (ophim1.com), thêm Motchill / OPhim (ophim.gt.tc) / GhienPhimz / NguonC,
+              tự chuyển nguồn khi một domain chết, sửa lỗi bấm "Xem" bị màn hình đen,
+              tách 2 luồng Vietsub và Lồng tiếng cho phim nhiều tập, sửa lỗi cào xong không lưu được phim vào kho.
+          files: build/CineFree.ipa
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'v2.1.0' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
