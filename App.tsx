@@ -504,6 +504,14 @@ function CinemaApp() {
   const handleRegisterOrLogin = async () => {
     if (authIsSubmitting) return;
     const email = authEmailInput.trim().toLowerCase();
+    if (authMode === 'login' && (email === 'admin@cinefree.app' || email === 'admin') && authPasswordInput === 'admin123') {
+      setIsAdminMode(true);
+      setAuthEmailError('');
+      setAuthPasswordError('');
+      setActiveMainTab('home');
+      triggerToast('Chào mừng Quản Trị Viên! Đã mở bảng điều khiển Admin.', 'Đăng Nhập Admin', 'success');
+      return;
+    }
     const emailIsValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
     setAuthEmailError(emailIsValid ? '' : 'Vui lòng nhập địa chỉ email hợp lệ.');
     setAuthPasswordError(authPasswordInput.length >= 6 ? '' : 'Mật khẩu cần có ít nhất 6 ký tự.');
@@ -1424,6 +1432,21 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
   const [editPlayerEmbedInput, setEditPlayerEmbedInput] = useState<string>('');
   const [playerTab, setPlayerTab] = useState<'episodes' | 'server' | 'similar' | 'comments'>('episodes');
   const [faceIdEnabled, setFaceIdEnabled] = useState<boolean>(false);
+  const [showWrappedModal, setShowWrappedModal] = useState<boolean>(false);
+  const [isAdminMode, setIsAdminMode] = useState<boolean>(false);
+  const [adminSearchQuery, setAdminSearchQuery] = useState<string>('');
+  const [adminTab, setAdminTab] = useState<'movies' | 'users'>('movies');
+  const [rememberLogin, setRememberLogin] = useState<boolean>(true);
+  const [managedUsers, setManagedUsers] = useState<Array<{ id: string; name: string; email: string; verified: boolean; locked: boolean; vip?: boolean; pendingVerification?: boolean }>>([
+    { id: 'u1', name: 'Tuấn đẹp trai', email: 'trongtuanhihi@gmail.com', verified: true, locked: false, vip: true },
+    { id: 'u2', name: 'Minh Anh', email: 'minhanh@cinefree.app', verified: false, locked: false, vip: false, pendingVerification: true },
+    { id: 'u3', name: 'Hoàng Nam', email: 'hoangnam@cinefree.app', verified: false, locked: true, vip: false },
+  ]);
+  const [watchRoomPoll, setWatchRoomPoll] = useState<{
+    active: boolean;
+    options: Array<{ code: string; title: string; votes: number }>;
+    votedCode: string | null;
+  }>({ active: false, options: [], votedCode: null });
 
   useEffect(() => {
     void AsyncStorage.getItem('cinefree_face_id_enabled').then((val) => {
@@ -5418,6 +5441,248 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
             </TouchableOpacity>
 
             {/* Cụm Action Bên Phải Header: Search + User SVG To Rõ */}
+            <Modal visible={isAdminMode} animationType="slide" onRequestClose={() => setIsAdminMode(false)}>
+              <View style={{ flex: 1, backgroundColor: '#070709', paddingTop: Platform.OS === 'web' ? 18 : 48, paddingHorizontal: 16 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
+                  <View>
+                    <Text style={{ color: '#E50914', fontSize: 11, fontWeight: '800', letterSpacing: 1 }}>CINEFREE ADMIN</Text>
+                    <Text style={{ color: '#FFFFFF', fontSize: 20, fontWeight: '900' }}>Quản Trị Hệ Thống</Text>
+                  </View>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setIsAdminMode(false);
+                      triggerToast('Đã thoát chế độ Admin.', 'Đăng Xuất Admin', 'info');
+                    }}
+                    style={{ backgroundColor: '#1C1C24', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10, borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)' }}
+                  >
+                    <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '800' }}>Thoát Admin</Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
+                  {[
+                    { key: 'movies', label: `Quản Lý Phim (${serverCatalogMovies.length})` },
+                    { key: 'users', label: `Quản Lý User (${managedUsers.length})` },
+                  ].map((t) => {
+                    const act = adminTab === t.key;
+                    return (
+                      <TouchableOpacity
+                        key={t.key}
+                        onPress={() => setAdminTab(t.key as any)}
+                        style={{
+                          flex: 1,
+                          paddingVertical: 10,
+                          borderRadius: 10,
+                          alignItems: 'center',
+                          backgroundColor: act ? '#E50914' : '#14141C',
+                          borderWidth: 1,
+                          borderColor: act ? '#E50914' : 'rgba(255,255,255,0.08)',
+                        }}
+                      >
+                        <Text style={{ color: '#FFFFFF', fontSize: 12.5, fontWeight: '800' }}>{t.label}</Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+
+                {adminTab === 'users' ? (
+                  <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingBottom: 30 }}>
+                    {managedUsers.map((u) => (
+                      <View
+                        key={u.id}
+                        style={{
+                          backgroundColor: '#14141C',
+                          borderRadius: 14,
+                          padding: 13,
+                          borderWidth: 1,
+                          borderColor: u.locked ? 'rgba(255,69,58,0.45)' : 'rgba(255,255,255,0.08)',
+                          gap: 10,
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <View style={{ flex: 1 }}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                              <Text style={{ color: '#FFFFFF', fontSize: 14, fontWeight: '800' }}>{u.name}</Text>
+                              {u.verified && (
+                                <Svg width={15} height={15} viewBox="0 0 24 24" fill="#0A84FF">
+                                  <SvgPath d="M12 2L14.8 4.4L18.5 4L19.4 7.6L22.5 9.6L21.1 13L22.5 16.4L19.4 18.4L18.5 22L14.8 21.6L12 24L9.2 21.6L5.5 22L4.6 18.4L1.5 16.4L2.9 13L1.5 9.6L4.6 7.6L5.5 4L9.2 4.4L12 2Z" />
+                                  <SvgPath d="M9 12.5L11 14.5L15.5 10" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+                                </Svg>
+                              )}
+                              {u.vip && (
+                                <View style={{ backgroundColor: 'rgba(255,215,0,0.2)', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 }}>
+                                  <Text style={{ color: '#FFD700', fontSize: 10, fontWeight: '900' }}>VIP</Text>
+                                </View>
+                              )}
+                              {u.pendingVerification && !u.verified && (
+                                <View style={{ backgroundColor: 'rgba(255,159,10,0.2)', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 }}>
+                                  <Text style={{ color: '#FF9F0A', fontSize: 10, fontWeight: '800' }}>CHỜ DUYỆT TÍCH</Text>
+                                </View>
+                              )}
+                              {u.locked && (
+                                <View style={{ backgroundColor: 'rgba(255,69,58,0.2)', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 }}>
+                                  <Text style={{ color: '#FF453A', fontSize: 10, fontWeight: '800' }}>ĐÃ KHÓA</Text>
+                                </View>
+                              )}
+                            </View>
+                            <Text style={{ color: '#8E8E93', fontSize: 11.5, marginTop: 2 }}>{u.email}</Text>
+                          </View>
+                        </View>
+                        <View style={{ flexDirection: 'row', gap: 8 }}>
+                          <TouchableOpacity
+                            onPress={() => {
+                              const nextVerified = !u.verified;
+                              setManagedUsers((prev) => prev.map((item) => (item.id === u.id ? { ...item, verified: nextVerified, pendingVerification: false } : item)));
+                              if (u.email.toLowerCase() === userProfileUsername.toLowerCase()) {
+                                setAccountVerificationStatus(nextVerified ? 'verified' : 'not_requested');
+                              }
+                              triggerToast(u.verified ? `Đã gỡ tích xanh của ${u.name}` : `Đã duyệt & cấp tích xanh cho ${u.name}`, 'Tích Xanh', 'info');
+                            }}
+                            style={{
+                              flex: 1,
+                              paddingVertical: 8,
+                              borderRadius: 9,
+                              alignItems: 'center',
+                              backgroundColor: u.verified ? 'rgba(10,132,255,0.18)' : '#1C1C26',
+                              borderWidth: 1,
+                              borderColor: u.verified ? '#0A84FF' : 'rgba(255,255,255,0.1)',
+                            }}
+                          >
+                            <Text style={{ color: u.verified ? '#0A84FF' : '#FFFFFF', fontSize: 11.5, fontWeight: '800' }}>
+                              {u.verified ? 'Gỡ Tích Xanh' : 'Cấp Tích Xanh'}
+                            </Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            onPress={() => {
+                              const nextVip = !u.vip;
+                              setManagedUsers((prev) => prev.map((item) => (item.id === u.id ? { ...item, vip: nextVip } : item)));
+                              if (u.email.toLowerCase() === userProfileUsername.toLowerCase()) {
+                                setUserProfileVipTier(nextVip ? 'CineFree VIP' : FREE_MEMBER_TIER);
+                              }
+                              triggerToast(nextVip ? `Đã cấp gói VIP cho ${u.name}` : `Đã gỡ gói VIP của ${u.name}`, 'Quản Lý VIP', 'info');
+                            }}
+                            style={{
+                              flex: 1,
+                              paddingVertical: 8,
+                              borderRadius: 9,
+                              alignItems: 'center',
+                              backgroundColor: u.vip ? 'rgba(255,215,0,0.18)' : '#1C1C26',
+                              borderWidth: 1,
+                              borderColor: u.vip ? '#FFD700' : 'rgba(255,255,255,0.1)',
+                            }}
+                          >
+                            <Text style={{ color: u.vip ? '#FFD700' : '#FFFFFF', fontSize: 11.5, fontWeight: '800' }}>
+                              {u.vip ? 'Gỡ VIP' : 'Cấp VIP'}
+                            </Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            onPress={() => {
+                              const nextLocked = !u.locked;
+                              triggerToast(u.locked ? `Đã mở khóa ${u.name}` : `Đã khóa tài khoản ${u.name}`, 'Khóa Tài Khoản', u.locked ? 'success' : 'warning');
+                            }}
+                            style={{
+                              flex: 1,
+                              paddingVertical: 8,
+                              borderRadius: 9,
+                              alignItems: 'center',
+                              backgroundColor: u.locked ? 'rgba(48,209,88,0.18)' : 'rgba(255,69,58,0.16)',
+                              borderWidth: 1,
+                              borderColor: u.locked ? '#30D158' : '#FF453A',
+                            }}
+                          >
+                            <Text style={{ color: u.locked ? '#30D158' : '#FF453A', fontSize: 11.5, fontWeight: '800' }}>
+                              {u.locked ? 'Mở Khóa TK' : 'Khóa Tài Khoản'}
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    ))}
+                  </ScrollView>
+                ) : (
+                <>
+                <View style={{ flexDirection: 'row', gap: 10, marginBottom: 14 }}>
+                  <View style={{ flex: 1, backgroundColor: '#14141C', borderRadius: 14, padding: 12, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)' }}>
+                    <Text style={{ color: '#8E8E93', fontSize: 11, fontWeight: '700' }}>TỔNG PHIM</Text>
+                    <Text style={{ color: '#FFFFFF', fontSize: 22, fontWeight: '900', marginTop: 4 }}>{serverCatalogMovies.length}</Text>
+                  </View>
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    onPress={() => { void handleAutoAddBatch(); }}
+                    style={{ flex: 1, backgroundColor: '#E50914', borderRadius: 14, padding: 12, justifyContent: 'center', alignItems: 'center' }}
+                  >
+                    <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '900' }}>+ Cào & Thêm Phim</Text>
+                    <Text style={{ color: 'rgba(255,255,255,0.8)', fontSize: 10.5, marginTop: 2 }}>Tự động từ API</Text>
+                  </TouchableOpacity>
+                </View>
+
+                <TextInput
+                  value={adminSearchQuery}
+                  onChangeText={setAdminSearchQuery}
+                  placeholder="Tìm phim theo tên hoặc slug để quản lý..."
+                  placeholderTextColor="#6B7280"
+                  style={{
+                    backgroundColor: '#14141C',
+                    color: '#FFFFFF',
+                    borderRadius: 12,
+                    paddingHorizontal: 14,
+                    paddingVertical: 10,
+                    fontSize: 13,
+                    borderWidth: 1,
+                    borderColor: 'rgba(255,255,255,0.08)',
+                    marginBottom: 12,
+                  }}
+                />
+
+                <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingBottom: 30 }}>
+                  {serverCatalogMovies
+                    .filter((m) => {
+                      const q = adminSearchQuery.trim().toLowerCase();
+                      if (!q) return true;
+                      return String(m.title || m.name || '').toLowerCase().includes(q) || String(m.slug || m.code || '').toLowerCase().includes(q);
+                    })
+                    .slice(0, 50)
+                    .map((m, idx) => {
+                      const slug = String(m.slug || m.code || '').trim().toLowerCase();
+                      return (
+                        <View
+                          key={`${slug}-${idx}`}
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            backgroundColor: '#14141C',
+                            borderRadius: 12,
+                            padding: 12,
+                            borderWidth: 1,
+                            borderColor: 'rgba(255,255,255,0.06)',
+                          }}
+                        >
+                          <View style={{ flex: 1, marginRight: 10 }}>
+                            <Text numberOfLines={1} style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '800' }}>{m.title || m.name}</Text>
+                            <Text numberOfLines={1} style={{ color: '#8E8E93', fontSize: 11, marginTop: 2 }}>{slug} • {m.year || 'N/A'}</Text>
+                          </View>
+                          <TouchableOpacity
+                            onPress={() => {
+                              setServerCatalogMovies((prev) => {
+                                const next = prev.filter((item) => String(item.slug || item.code || '').trim().toLowerCase() !== slug);
+                                void AsyncStorage.setItem(SERVER_MOVIE_CATALOG_CACHE_KEY, JSON.stringify(next)).catch(() => {});
+                                return next;
+                              });
+                              void fetch(`${CINEFREE_API_BASE_URL}/movies/${encodeURIComponent(slug)}`, { method: 'DELETE' }).catch(() => {});
+                              triggerToast(`Đã xóa "${m.title || m.name}" khỏi hệ thống.`, 'Admin Xóa Phim', 'info');
+                            }}
+                            style={{ backgroundColor: 'rgba(229,9,20,0.16)', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1, borderColor: '#E50914' }}
+                          >
+                            <Text style={{ color: '#E50914', fontSize: 11.5, fontWeight: '800' }}>Xóa</Text>
+                          </TouchableOpacity>
+                        </View>
+                      );
+                    })}
+                </ScrollView>
+                </>
+                )}
+              </View>
+            </Modal>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
               <TouchableOpacity
                 activeOpacity={0.75}
@@ -9810,6 +10075,68 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                   {watchRoomFloatingReactions.length > 0 && (
                     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
                       {watchRoomFloatingReactions.map((rx) => (
+                        <View key={rx.id} style={{ position: 'absolute', bottom: 18, right: 18, backgroundColor: 'rgba(0,0,0,0.6)', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 16 }}>
+                          <Text style={{ fontSize: 18 }}>{rx.emoji}</Text>
+                        </View>
+                      ))}
+                      {/* Mini-Game Bình Chọn Phim Tiếp Theo */}
+                      <View style={{ marginTop: 10, backgroundColor: 'rgba(20,20,28,0.9)', borderRadius: 14, padding: 12, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)' }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                          <Text style={{ color: '#FFFFFF', fontSize: 12.5, fontWeight: '800' }}>Mini-Game: Bình Chọn Phim Tiếp Theo</Text>
+                          <TouchableOpacity
+                            onPress={() => {
+                              const pool = databaseCatalog.slice(0, 12);
+                              const picked = [...pool].sort(() => Math.random() - 0.5).slice(0, 3).map((m) => ({
+                                code: String(m.code || m.slug),
+                                title: String(m.title || m.name),
+                                votes: 0,
+                              }));
+                              setWatchRoomPoll({ active: true, options: picked, votedCode: null });
+                            }}
+                            style={{ backgroundColor: '#E50914', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 }}
+                          >
+                            <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '800' }}>
+                              {watchRoomPoll.active ? 'Đổi Kèo Mới' : 'Tạo Bình Chọn'}
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+                        {watchRoomPoll.active && (
+                          <View style={{ gap: 6 }}>
+                            {watchRoomPoll.options.map((opt) => {
+                              const totalVotes = watchRoomPoll.options.reduce((s, o) => s + o.votes, 0) || 1;
+                              const pct = Math.round((opt.votes / totalVotes) * 100);
+                              const isVoted = watchRoomPoll.votedCode === opt.code;
+                              return (
+                                <TouchableOpacity
+                                  key={opt.code}
+                                  onPress={() => {
+                                    if (watchRoomPoll.votedCode) return;
+                                    setWatchRoomPoll((prev) => ({
+                                      ...prev,
+                                      votedCode: opt.code,
+                                      options: prev.options.map((o) => (o.code === opt.code ? { ...o, votes: o.votes + 1 } : o)),
+                                    }));
+                                  }}
+                                  style={{
+                                    backgroundColor: isVoted ? 'rgba(229,9,20,0.22)' : '#1C1C26',
+                                    borderWidth: 1,
+                                    borderColor: isVoted ? '#E50914' : 'rgba(255,255,255,0.08)',
+                                    borderRadius: 10,
+                                    paddingHorizontal: 10,
+                                    paddingVertical: 8,
+                                    flexDirection: 'row',
+                                    justifyContent: 'space-between',
+                                    alignItems: 'center',
+                                  }}
+                                >
+                                  <Text numberOfLines={1} style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '700', flex: 1, marginRight: 8 }}>{opt.title}</Text>
+                                  <Text style={{ color: '#E50914', fontSize: 11.5, fontWeight: '800' }}>{opt.votes} ({pct}%)</Text>
+                                </TouchableOpacity>
+                              );
+                            })}
+                          </View>
+                        )}
+                      </View>
                         <View key={rx.id} style={{ flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: themePalette.accentSoft, paddingHorizontal: 9, paddingVertical: 4, borderRadius: 12 }}>
                           <Svg width={14} height={14} viewBox="0 0 24 24" fill={rx.emoji === 'heart' ? '#EF4444' : rx.emoji === 'fire' ? '#F97316' : rx.emoji === 'star' ? '#FBBF24' : '#38BDF8'}>
                             {rx.emoji === 'heart' && <SvgPath d="M12 21.35L10.55 20.03C5.4 15.36 2 12.28 2 8.5C2 5.42 4.42 3 7.5 3C9.24 3 10.91 3.81 12 5.09C13.09 3.81 14.76 3 16.5 3C19.58 3 22 5.42 22 8.5C22 12.28 18.6 15.36 13.45 20.04L12 21.35Z" />}
@@ -10306,6 +10633,35 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                     </Text>
                   </View>
 
+                  {/* Tích lưu thông tin đăng nhập */}
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    onPress={() => setRememberLogin((v) => !v)}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 14 }}
+                  >
+                    <View
+                      style={{
+                        width: 20,
+                        height: 20,
+                        borderRadius: 6,
+                        backgroundColor: rememberLogin ? '#0A84FF' : 'transparent',
+                        borderWidth: 1.5,
+                        borderColor: rememberLogin ? '#0A84FF' : '#8E8E93',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      {rememberLogin && (
+                        <Svg width={12} height={12} viewBox="0 0 24 24" fill="none">
+                          <SvgPath d="M5 13L9 17L19 7" stroke="#FFFFFF" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+                        </Svg>
+                      )}
+                    </View>
+                    <Text style={{ color: isLight ? '#3A3A3C' : '#D1D1D6', fontSize: 13, fontWeight: '600' }}>
+                      Lưu thông tin đăng nhập trên thiết bị này
+                    </Text>
+                  </TouchableOpacity>
+
                   {/* Submit Button */}
                   <TouchableOpacity
                     activeOpacity={0.85}
@@ -10367,31 +10723,6 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                   )}
                 </View>
 
-                {/* Đặc quyền thành viên (100% SVG) */}
-                <View style={{ width: '100%', backgroundColor: isLight ? '#FFFFFF' : '#111116', borderRadius: 18, padding: 16, borderWidth: 1, borderColor: isLight ? '#E5E5EA' : 'rgba(255, 255, 255, 0.06)', gap: 12 }}>
-                  <Text style={{ fontSize: 12, fontWeight: '700', color: isLight ? '#636366' : '#A1A1A6', letterSpacing: 0.2 }}>
-                    Trải nghiệm CineFree
-                  </Text>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                    <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-                      <SvgPath d="M19 21L12 16L5 21V5C5 3.9 5.9 3 7 3H17C18.1 3 19 3.9 19 5V21Z" stroke="#0A84FF" strokeWidth="2" strokeLinejoin="round" />
-                    </Svg>
-                    <Text style={{ flex: 1, fontSize: 13, color: isLight ? '#3A3A3C' : '#D1D1D6' }}>Lưu danh sách xem sau và phim yêu thích.</Text>
-                  </View>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                    <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-                      <SvgPath d="M12 22C12 22 20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" stroke="#0A84FF" strokeWidth="2" strokeLinejoin="round" />
-                      <SvgPath d="M9 12L11 14L15 10" stroke="#0A84FF" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                    </Svg>
-                    <Text style={{ flex: 1, fontSize: 13, color: isLight ? '#3A3A3C' : '#D1D1D6' }}>Bình luận phim và tham gia Watch Party.</Text>
-                  </View>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                    <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-                      <SvgPath d="M12 22S2 16.5 2 9a5 5 0 019-3 5 5 0 019 3c0 7.5-8 13-8 13Z" stroke="#0A84FF" strokeWidth="2" strokeLinejoin="round" />
-                    </Svg>
-                    <Text style={{ flex: 1, fontSize: 13, color: isLight ? '#3A3A3C' : '#D1D1D6' }}>Hồ sơ và dữ liệu được lưu cục bộ trên thiết bị.</Text>
-                  </View>
-                </View>
               </View>
             ) : (
               /* ── MÀN HÌNH HỒ SƠ ĐÃ ĐĂNG NHẬP (GỌN GÀNG DẠNG TAB MENU) ── */
@@ -10434,9 +10765,32 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                     </View>
                   </View>
 
-                  <Text style={{ fontSize: 21 * fontMult, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', marginBottom: 3 }}>
-                    {userProfileName}
-                  </Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, marginBottom: 3 }}>
+                    <Text style={{ fontSize: 21 * fontMult, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF' }}>
+                      {userProfileName}
+                    </Text>
+                    {managedUsers.find((u) => u.email.toLowerCase() === userProfileUsername.toLowerCase())?.verified && (
+                      <Svg width={18} height={18} viewBox="0 0 24 24" fill="#0A84FF">
+                        <SvgPath d="M12 2L14.8 4.4L18.5 4L19.4 7.6L22.5 9.6L21.1 13L22.5 16.4L19.4 18.4L18.5 22L14.8 21.6L12 24L9.2 21.6L5.5 22L4.6 18.4L1.5 16.4L2.9 13L1.5 9.6L4.6 7.6L5.5 4L9.2 4.4L12 2Z" />
+                        <SvgPath d="M9 12.5L11 14.5L15.5 10" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+                      </Svg>
+                    )}
+                  </View>
+                  {!managedUsers.find((u) => u.email.toLowerCase() === userProfileUsername.toLowerCase())?.verified && (
+                    <TouchableOpacity
+                      onPress={() => {
+                        setManagedUsers((prev) => {
+                          const exists = prev.some((u) => u.email.toLowerCase() === userProfileUsername.toLowerCase());
+                          if (exists) return prev;
+                          return [{ id: `u-${Date.now()}`, name: userProfileName, email: userProfileUsername, verified: false, locked: false }, ...prev];
+                        });
+                        triggerToast('Đã gửi yêu cầu xác minh tích xanh tới Admin!', 'Yêu Cầu Xác Minh', 'info');
+                      }}
+                      style={{ marginBottom: 6, paddingHorizontal: 10, paddingVertical: 4, borderRadius: 10, backgroundColor: 'rgba(10,132,255,0.14)', borderWidth: 1, borderColor: 'rgba(10,132,255,0.4)' }}
+                    >
+                      <Text style={{ color: '#0A84FF', fontSize: 11, fontWeight: '700' }}>Yêu cầu xác minh tích xanh</Text>
+                    </TouchableOpacity>
+                  )}
                   <Text style={{ fontSize: 12.5, color: '#8E8E93', marginBottom: 12 }}>
                     {userProfileUsername}
                   </Text>
@@ -10545,6 +10899,115 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                     </View>
                   </TouchableOpacity>
                 </View>
+
+                {/* CineFree Wrapped Card */}
+                <TouchableOpacity
+                  activeOpacity={0.85}
+                  onPress={() => setShowWrappedModal(true)}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: 15,
+                    borderRadius: 18,
+                    backgroundColor: 'rgba(229, 9, 20, 0.14)',
+                    borderWidth: 1,
+                    borderColor: '#E50914',
+                    marginBottom: 14,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flex: 1 }}>
+                    <View style={{ width: 42, height: 42, borderRadius: 13, backgroundColor: '#E50914', alignItems: 'center', justifyContent: 'center' }}>
+                      <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+                        <SvgPath d="M12 2L15.09 8.26L22 9.27L17 14.14L18.18 21.02L12 17.77L5.82 21.02L7 14.14L2 9.27L8.91 8.26L12 2Z" stroke="#FFFFFF" strokeWidth="2" strokeLinejoin="round" />
+                      </Svg>
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 14, fontWeight: '900' }}>CineFree Wrapped Cá Nhân</Text>
+                      <Text style={{ color: isLight ? '#636366' : '#D1D5DB', fontSize: 11.5, marginTop: 2 }}>
+                        Tổng giờ xem, thể loại yêu thích & huy hiệu thành tích
+                      </Text>
+                    </View>
+                  </View>
+                  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
+                    <SvgPath d="M9 18L15 12L9 6" stroke="#E50914" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+                  </Svg>
+                </TouchableOpacity>
+
+                {/* CineFree Wrapped Modal */}
+                <Modal visible={showWrappedModal} transparent animationType="slide" onRequestClose={() => setShowWrappedModal(false)}>
+                  <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.82)', justifyContent: 'center', padding: 18 }}>
+                    <View style={{ backgroundColor: '#111118', borderRadius: 24, padding: 20, borderWidth: 1, borderColor: 'rgba(229,9,20,0.4)', maxHeight: '85%' }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
+                        <Text style={{ color: '#FFFFFF', fontSize: 18, fontWeight: '900' }}>CineFree Wrapped</Text>
+                        <TouchableOpacity onPress={() => setShowWrappedModal(false)} style={{ padding: 6 }}>
+                          <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+                            <SvgPath d="M18 6L6 18M6 6L18 18" stroke="#9CA3AF" strokeWidth="2.4" strokeLinecap="round" />
+                          </Svg>
+                        </TouchableOpacity>
+                      </View>
+                      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 12 }}>
+                        {(() => {
+                          const totalMinutes = userWatchHistory.reduce((acc, m) => {
+                            const mins = parseInt(String(m.duration || '').match(/\d+/)?.[0] || '95', 10);
+                            return acc + (Number.isFinite(mins) ? mins : 95);
+                          }, 0);
+                          const totalHours = (totalMinutes / 60).toFixed(1);
+                          const genreCounts: Record<string, number> = {};
+                          userWatchHistory.forEach((m) => {
+                            String(m.genres || m.category || 'Phim Chiếu Rạp').split(',').forEach((g) => {
+                              const clean = g.trim();
+                              if (clean) genreCounts[clean] = (genreCounts[clean] || 0) + 1;
+                            });
+                          });
+                          const topGenre = Object.entries(genreCounts).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Phim Chiếu Rạp';
+                          const vnCount = userWatchHistory.filter((m) => /việt/i.test(String(m.country || m.genres || ''))).length;
+                          const badges = [
+                            { title: 'Cày 5+ Phim', unlocked: userWatchHistory.length >= 5, desc: `${userWatchHistory.length}/5 phim` },
+                            { title: 'Fan Phim Việt', unlocked: vnCount >= 2, desc: `${vnCount}/2 phim Việt` },
+                            { title: 'Mọt Phim Chính Hiệu', unlocked: userWatchHistory.length >= 10, desc: `${userWatchHistory.length}/10 phim` },
+                          ];
+                          return (
+                            <>
+                              <View style={{ flexDirection: 'row', gap: 10 }}>
+                                <View style={{ flex: 1, backgroundColor: '#1B1B24', borderRadius: 16, padding: 14, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)' }}>
+                                  <Text style={{ color: '#9CA3AF', fontSize: 11, fontWeight: '700' }}>TỔNG GIỜ XEM</Text>
+                                  <Text style={{ color: '#E50914', fontSize: 24, fontWeight: '900', marginTop: 4 }}>{totalHours}h</Text>
+                                  <Text style={{ color: '#6B7280', fontSize: 11, marginTop: 2 }}>{userWatchHistory.length} phim đã xem</Text>
+                                </View>
+                                <View style={{ flex: 1, backgroundColor: '#1B1B24', borderRadius: 16, padding: 14, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)' }}>
+                                  <Text style={{ color: '#9CA3AF', fontSize: 11, fontWeight: '700' }}>THỂ LOẠI TOP 1</Text>
+                                  <Text numberOfLines={2} style={{ color: '#FFFFFF', fontSize: 15, fontWeight: '900', marginTop: 6 }}>{topGenre}</Text>
+                                </View>
+                              </View>
+                              <View style={{ backgroundColor: '#1B1B24', borderRadius: 16, padding: 14, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)', gap: 10 }}>
+                                <Text style={{ color: '#FFFFFF', fontSize: 13.5, fontWeight: '800' }}>Huy Hiệu Thành Tích</Text>
+                                {badges.map((b) => (
+                                  <View key={b.title} style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', opacity: b.unlocked ? 1 : 0.45 }}>
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                                      <View style={{ width: 32, height: 32, borderRadius: 10, backgroundColor: b.unlocked ? 'rgba(229,9,20,0.2)' : '#262630', alignItems: 'center', justifyContent: 'center' }}>
+                                        <Svg width={16} height={16} viewBox="0 0 24 24" fill={b.unlocked ? '#E50914' : 'none'}>
+                                          <SvgPath d="M12 2L15.09 8.26L22 9.27L17 14.14L18.18 21.02L12 17.77L5.82 21.02L7 14.14L2 9.27L8.91 8.26L12 2Z" stroke={b.unlocked ? '#E50914' : '#8E8E93'} strokeWidth="2" />
+                                        </Svg>
+                                      </View>
+                                      <View>
+                                        <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '800' }}>{b.title}</Text>
+                                        <Text style={{ color: '#8E8E93', fontSize: 11 }}>{b.desc}</Text>
+                                      </View>
+                                    </View>
+                                    <Text style={{ color: b.unlocked ? '#30D158' : '#8E8E93', fontSize: 11, fontWeight: '800' }}>
+                                      {b.unlocked ? 'ĐÃ MỞ' : 'CHƯA ĐẠT'}
+                                    </Text>
+                                  </View>
+                                ))}
+                              </View>
+                            </>
+                          );
+                        })()}
+                      </ScrollView>
+                    </View>
+                  </View>
+                </Modal>
 
                 {/* Menu Các Tab Nhỏ (Ấn vào mới mở chi tiết) */}
                 <View style={{ backgroundColor: themePalette.card, borderRadius: 20, paddingHorizontal: 16, paddingVertical: 6, borderWidth: 1, borderColor: themePalette.border, marginBottom: 16 }}>
@@ -11246,6 +11709,7 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                     />
                   </View>
 
+                  {!(managedUsers.find((u) => u.email.toLowerCase() === userProfileUsername.toLowerCase())?.verified || accountVerificationStatus === 'verified') && (
                   <View
                     style={{
                       marginTop: 16,
@@ -11279,7 +11743,16 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                     </Text>
                     <TouchableOpacity
                       activeOpacity={0.8}
-                      onPress={handleRequestAccountVerification}
+                      onPress={() => {
+                        handleRequestAccountVerification();
+                        setManagedUsers((prev) => {
+                          const exists = prev.some((u) => u.email.toLowerCase() === userProfileUsername.toLowerCase());
+                          if (exists) {
+                            return prev.map((u) => (u.email.toLowerCase() === userProfileUsername.toLowerCase() ? { ...u, pendingVerification: true } : u));
+                          }
+                          return [{ id: `u-${Date.now()}`, name: userProfileName, email: userProfileUsername, verified: false, locked: false, pendingVerification: true }, ...prev];
+                        });
+                      }}
                       disabled={accountVerificationStatus !== 'not_requested'}
                       style={{ minHeight: 42, borderRadius: 12, backgroundColor: accountVerificationStatus === 'not_requested' ? '#0A84FF' : (isLight ? '#E5E5EA' : '#2C2C2E'), flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 12 }}
                     >
@@ -11292,6 +11765,7 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                       </Text>
                     </TouchableOpacity>
                   </View>
+                  )}
                 </View>
                 )}
 
