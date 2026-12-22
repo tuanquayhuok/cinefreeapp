@@ -50,10 +50,6 @@
           "chatgpt",
           "canva"
         ],
-        "NSFaceIDUsageDescription": "LockX sử dụng Face ID để xác thực và bảo vệ an toàn cho tài khoản và két sắt của bạn.",
-        "NSMicrophoneUsageDescription": "LockX cần quyền micro để thực hiện cuộc gọi thoại bảo mật.",
-        "NSCameraUsageDescription": "LockX cần quyền camera để chụp ảnh đại diện và quét mã.",
-        "NSPhotoLibraryUsageDescription": "LockX cần quyền truy cập thư viện ảnh để đổi ảnh đại diện và lưu tệp.",
         "UIFileSharingEnabled": true,
         "LSSupportsOpeningDocumentsInPlace": true,
         "UIBackgroundModes": [
@@ -65,6 +61,7 @@
         "CADisableMinimumFrameDuration": true,
         "NSSupportsLiveActivities": true,
         "NSSupportsLiveActivitiesFrequentUpdates": true,
+        "NSFaceIDUsageDescription": "CineFree sử dụng Face ID để xác thực và đăng nhập nhanh vào tài khoản của bạn.",
         "NSAppTransportSecurity": {
           "NSAllowsArbitraryLoads": true
         }
@@ -73,6 +70,10 @@
     "android": {
       "package": "com.cinemavip.app",
       "hardwareAccelerated": true,
+      "permissions": [
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.USE_FINGERPRINT"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#000000",
         "foregroundImage": "./assets/android-icon-foreground.png"
@@ -84,19 +85,8 @@
     "plugins": [
       "expo-font",
       "expo-asset",
-      [
-        "expo-local-authentication",
-        {
-          "faceIDPermission": "LockX sử dụng Face ID để xác thực và bảo vệ an toàn cho tài khoản và két sắt của bạn."
-        }
-      ],
       "expo-audio",
-      [
-        "expo-camera",
-        {
-          "cameraPermission": "LockX cần quyền truy cập camera để quét mã QR kết bạn và bảo mật."
-        }
-      ],
+      "expo-local-authentication",
       [
         "expo-notifications",
         {

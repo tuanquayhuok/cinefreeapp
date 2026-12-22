@@ -8,7 +8,7 @@ try {
   const App = require('./App').default;
   RootComponent = App;
 } catch (startupError: any) {
-  console.error('LockX Fatal Startup Error:', startupError);
+  console.error('CineFree Fatal Startup Error:', startupError);
   RootComponent = () =>
     React.createElement(
       SafeAreaView,

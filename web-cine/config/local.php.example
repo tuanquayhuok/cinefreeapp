@@ -1,0 +1,12 @@
+<?php
+declare(strict_types=1);
+
+return [
+    'APP_KEY' => 'REPLACE_WITH_RANDOM_VALUE_AT_LEAST_32_CHARACTERS',
+    'APP_ALLOWED_ORIGIN' => 'https://YOUR_APP_WEB_ORIGIN',
+    'DB_HOST' => 'localhost',
+    'DB_PORT' => '3306',
+    'DB_NAME' => 'CPANEL_PREFIX_cineback',
+    'DB_USER' => 'CPANEL_PREFIX_cinedata',
+    'DB_PASSWORD' => 'REPLACE_WITH_DATABASE_PASSWORD',
+];

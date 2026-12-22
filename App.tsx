@@ -19,7 +19,9 @@ import {
   useColorScheme,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-const NativeWebView: any = Platform.OS !== 'web' ? require('react-native-webview').WebView : null;
+import * as Device from 'expo-device';
+import * as DocumentPicker from 'expo-document-picker';
+import * as FileSystem from 'expo-file-system/legacy';
 import {
   Svg,
   Path as SvgPath,
@@ -34,6 +36,302 @@ import {
   Polygon as SvgPolygon,
 } from 'react-native-svg';
 import { MUA_DO_POSTER_IMAGE } from './components/muadoPoster';
+
+const NativeNotifications: typeof import('expo-notifications') | null = Platform.OS === 'web'
+  ? null
+  : require('expo-notifications');
+const GlassEffectView: any = Platform.OS === 'ios' ? require('expo-glass-effect').GlassView : View;
+const NativeWebView: any = Platform.OS !== 'web' ? require('react-native-webview').WebView : null;
+
+if (NativeNotifications) {
+  NativeNotifications.setNotificationHandler({
+    handleNotification: async () => ({
+      shouldShowBanner: true,
+      shouldShowList: true,
+      shouldPlaySound: true,
+      shouldSetBadge: false,
+    }),
+  });
+}
+
+type CurrentDeviceDetails = {
+  modelName: string;
+  modelId: string | null;
+  platformName: string;
+  osVersion: string | null;
+  manufacturer: string | null;
+};
+
+type DiscoverPost = {
+  id: string;
+  authorId?: string;
+  author: string;
+  text: string;
+  createdAt: string;
+  likes: number;
+  liked: boolean;
+};
+
+type VipPaymentRecord = {
+  id: string;
+  plan: string;
+  amount: number;
+  purchasedAt: string;
+  expiresAt: string;
+  status: 'completed' | 'pending' | 'failed' | 'refunded';
+};
+
+const FREE_DAILY_DISCOVER_POST_LIMIT = 3;
+const VIP_SUBSCRIPTION_DAYS = 30;
+const FREE_MEMBER_TIER = 'Thành viên CineFree';
+const FREE_PLAN_LABEL = 'Gói Cơ Bản HD';
+const CINEFREE_API_BASE_URL = 'https://dev.quangtrongtuan.id.vn/api/v1';
+const SERVER_MOVIE_CATALOG_CACHE_KEY = 'cinefree_server_movie_catalog_v1';
+const SERVER_MOVIE_CATALOG_SEEDED_KEY = 'cinefree_server_movie_catalog_seeded_v1';
+const isDirectHlsUrl = (url: string) => /\.m3u8$/i.test(url.trim().split(/[?#]/, 1)[0]);
+const resolveEmbedPlayerUrl = (embedUrl: string, streamUrl: string) => {
+  const embed = embedUrl.trim();
+  if (embed && !isDirectHlsUrl(embed)) {
+    return embed.includes('autoplay=') ? embed : `${embed}${embed.includes('?') ? '&' : '?'}autoplay=1`;
+  }
+
+  const hlsUrl = isDirectHlsUrl(embed) ? embed : streamUrl.trim();
+  return hlsUrl ? `https://player.phimapi.com/player/?url=${encodeURIComponent(hlsUrl)}&autoplay=1` : '';
+};
+const NOTIFICATION_PERMISSION_REQUESTED_KEY = 'cinefree_notification_permission_requested';
+const KNOWN_NOTIFICATION_MOVIE_IDS_KEY = 'cinefree_known_notification_movie_ids';
+const MAX_PROFILE_AVATAR_BYTES = 1024 * 1024;
+const PAID_PROFILE_TIERS = new Set(['VIP Kim Cương 4K', 'VIP Standard 1080p']);
+
+const fetchBackendMovieCatalog = async (): Promise<Array<Record<string, any>>> => {
+  const movies: Array<Record<string, any>> = [];
+  let pages = 1;
+  for (let page = 1; page <= pages; page += 1) {
+    const response = await fetch(`${CINEFREE_API_BASE_URL}/movies?page=${page}&limit=100`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!response.ok) {
+      throw new Error(`Backend catalog returned HTTP ${response.status}.`);
+    }
+    const payload = await response.json();
+    if (!Array.isArray(payload?.data) || !Number.isInteger(payload?.meta?.pages)) {
+      throw new Error('Backend catalog response has an invalid shape.');
+    }
+    pages = Math.max(1, payload.meta.pages);
+    for (const movie of payload.data) {
+      if (!movie || typeof movie.slug !== 'string' || typeof movie.title !== 'string') continue;
+      const metadata = movie.metadata && typeof movie.metadata === 'object' ? movie.metadata : {};
+      movies.push({
+        code: movie.slug,
+        slug: movie.slug,
+        title: movie.title,
+        name: movie.title,
+        original_title: movie.original_title || '',
+        origin_name: movie.original_title || '',
+        image: movie.poster_url || '',
+        poster_url: movie.poster_url || '',
+        banner: movie.poster_url || '',
+        description: movie.description || '',
+        year: movie.year ? String(movie.year) : '',
+        duration: String(metadata.duration || ''),
+        rating: String(metadata.rating || ''),
+        views: '0',
+        chapter: String(metadata.chapter || ''),
+        director: String(metadata.director || ''),
+        cast: String(metadata.cast || ''),
+        type: String(metadata.type || ''),
+        category: String(metadata.category || ''),
+        genres: String(metadata.category || ''),
+        country: String(metadata.country || ''),
+        source: String(movie.source || ''),
+        embedUrl: '',
+        streamUrl: '',
+        hlsUrl: '',
+      });
+    }
+  }
+  return movies;
+};
+
+const syncMovieMetadataToBackend = async (movies: Array<Record<string, any>>): Promise<void> => {
+  const metadataText = (value: any): string => {
+    if (Array.isArray(value)) {
+      return value
+        .map((item) => {
+          if (item && typeof item === 'object') return String(item.name || item.title || '').trim();
+          return String(item || '').trim();
+        })
+        .filter(Boolean)
+        .join(', ');
+    }
+    return String(value || '').trim();
+  };
+  const items = movies.map((movie) => ({
+    slug: String(movie.slug || movie.code || '').trim(),
+    title: String(movie.title || movie.name || '').trim(),
+    original_title: String(movie.original_title || movie.origin_name || '').trim(),
+    poster_url: String(movie.poster_url || movie.image || movie.thumb_url || '').trim(),
+    year: movie.year ? String(movie.year) : '',
+    description: String(movie.description || movie.synopsis || '').trim(),
+    metadata: {
+      duration: String(movie.duration || movie.time || ''),
+      rating: String(movie.rating || ''),
+      chapter: String(movie.chapter || movie.episode_current || ''),
+      director: String(movie.director || ''),
+      cast: String(movie.cast || ''),
+      type: String(movie.type || ''),
+      category: metadataText(movie.genres || movie.category),
+      country: metadataText(movie.country),
+    },
+  })).filter((movie) => movie.slug && movie.title);
+  for (let offset = 0; offset < items.length; offset += 100) {
+    const response = await fetch(`${CINEFREE_API_BASE_URL}/movies/sync`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ movies: items.slice(offset, offset + 100) }),
+    });
+    if (!response.ok) {
+      throw new Error(`Backend movie sync returned HTTP ${response.status}.`);
+    }
+    const result = await response.json();
+    if (!result?.data || Number(result.data.invalid || 0) > 0) {
+      throw new Error('Backend rejected one or more movie metadata records.');
+    }
+  }
+};
+
+const normalizeMovieIdentity = (value: unknown): string => String(value || '')
+  .normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '')
+  .replace(/đ/g, 'd')
+  .replace(/Đ/g, 'D')
+  .toLowerCase()
+  .replace(/[^a-z0-9]+/g, ' ')
+  .trim();
+
+const normalizeMovieTitleForLookup = (value: unknown): string => {
+  const cleanTitle = String(value || '')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\s*[-–—]\s*(?:tập|episode|ep)\s*[\w\d]+.*$/i, '')
+    .trim();
+  const parts = cleanTitle.split(/\s+[-–—]\s+/).map((part) => part.trim());
+  const normalizePart = (part: string) => part
+    .normalize('NFC')
+    .toLocaleLowerCase('vi')
+    .replace(/[(),.:;!?'"\/_–—-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const normalizedParts = parts.map(normalizePart);
+  const canonicalTitle = normalizedParts.length > 1
+    && normalizedParts.every((part) => part === normalizedParts[0])
+    ? parts[0]
+    : cleanTitle;
+  return normalizePart(canonicalTitle);
+};
+
+const movieMetadataText = (value: unknown): string => {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (typeof value === 'boolean') return '';
+  if (Array.isArray(value)) {
+    return value.map(movieMetadataText).filter(Boolean).join(', ');
+  }
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    if (record.name || record.title || record.slug) {
+      return movieMetadataText(record.name || record.title || record.slug);
+    }
+    if (Array.isArray(record.list)) {
+      return movieMetadataText(record.list);
+    }
+    return Object.values(record).map(movieMetadataText).filter(Boolean).join(', ');
+  }
+  return '';
+};
+
+const PRESET_PROFILE_AVATARS = [
+  { id: 'preset:cinema', emoji: '🎬', backgroundColor: '#7C2D12' },
+  { id: 'preset:popcorn', emoji: '🍿', backgroundColor: '#9A3412' },
+  { id: 'preset:star', emoji: '⭐', backgroundColor: '#854D0E' },
+  { id: 'preset:moon', emoji: '🌙', backgroundColor: '#3730A3' },
+  { id: 'preset:cat', emoji: '🐱', backgroundColor: '#9D174D' },
+  { id: 'preset:fox', emoji: '🦊', backgroundColor: '#C2410C' },
+  { id: 'preset:bear', emoji: '🐻', backgroundColor: '#78350F' },
+  { id: 'preset:planet', emoji: '🪐', backgroundColor: '#5B21B6' },
+];
+
+const ProfileAvatar = ({ value, name, size }: { value: string; name: string; size: number }) => {
+  const preset = PRESET_PROFILE_AVATARS.find((item) => item.id === value);
+  if (value.startsWith('data:image/')) {
+    return <Image source={{ uri: value }} style={{ width: size, height: size, borderRadius: size * 0.34 }} resizeMode="cover" />;
+  }
+  return (
+    <View
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size * 0.34,
+        backgroundColor: preset?.backgroundColor || '#0A84FF',
+        alignItems: 'center',
+        justifyContent: 'center',
+      }}
+    >
+      <Text style={{ fontSize: preset ? size * 0.5 : size * 0.42, color: '#FFFFFF', fontWeight: '800' }}>
+        {preset?.emoji || (name.trim()[0] || 'C').toLocaleUpperCase()}
+      </Text>
+    </View>
+  );
+};
+
+const readCurrentDeviceDetails = (): CurrentDeviceDetails => {
+  if (Platform.OS === 'web') {
+    return {
+      modelName: 'Thiết bị web (trình duyệt không cung cấp model chính xác)',
+      modelId: null,
+      platformName: Device.osName || 'Trình duyệt',
+      osVersion: Device.osVersion || null,
+      manufacturer: null,
+    };
+  }
+  return {
+    modelName: Device.modelName || (Platform.OS === 'ios' ? 'Thiết bị Apple' : 'Thiết bị Android'),
+    modelId: Platform.OS === 'ios' && typeof Device.modelId === 'string' ? Device.modelId : null,
+    platformName: Platform.OS === 'ios' ? 'iOS' : 'Android',
+    osVersion: Device.osVersion || null,
+    manufacturer: Device.manufacturer || null,
+  };
+};
+
+const appStyles = StyleSheet.create({
+  fullScreenNavBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    borderBottomWidth: 0.5,
+    borderBottomColor: '#2C2C2E',
+    backgroundColor: '#000000',
+  },
+  fullScreenNavBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    minWidth: 60,
+  },
+  fullScreenNavBtnText: {
+    color: '#E50914',
+    fontSize: 16,
+    fontWeight: '500',
+  },
+  fullScreenNavTitle: {
+    color: '#FFFFFF',
+    fontSize: 17,
+    fontWeight: '600',
+    flex: 1,
+    textAlign: 'center',
+  },
+});
 
 class CineFreeErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -146,64 +444,288 @@ function CinemaApp() {
   const [authEmailInput, setAuthEmailInput] = useState<string>('');
   const [authPasswordInput, setAuthPasswordInput] = useState<string>('');
   const [authNameInput, setAuthNameInput] = useState<string>('');
-  const [authSelectedAvatar, setAuthSelectedAvatar] = useState<string>('avatar-red');
-  const [authPlanTier, setAuthPlanTier] = useState<'vip' | 'ultra_4k'>('ultra_4k');
-  const [authRememberMe, setAuthRememberMe] = useState<boolean>(true);
+  const [authIsLoading, setAuthIsLoading] = useState<boolean>(true);
+  const [authIsSubmitting, setAuthIsSubmitting] = useState<boolean>(false);
+  const [authEmailError, setAuthEmailError] = useState<string>('');
+  const [authPasswordError, setAuthPasswordError] = useState<string>('');
+  const [profileSaveIsLoading, setProfileSaveIsLoading] = useState<boolean>(false);
+  const [profileAvatarIsLoading, setProfileAvatarIsLoading] = useState<boolean>(false);
+  const [accountVerificationStatus, setAccountVerificationStatus] = useState<'not_requested' | 'pending' | 'verified'>('not_requested');
 
-  // Check saved login from AsyncStorage on launch
+  // Restore the device-local profile session without blocking app startup.
   useEffect(() => {
-    AsyncStorage.getItem('cinema_vip_user_auth').then((data) => {
-      if (data) {
-        try {
-          const parsed = JSON.parse(data);
-          if (parsed && parsed.isLoggedIn) {
-            setIsUserLoggedIn(true);
-            if (parsed.name) setUserProfileName(parsed.name);
-            if (parsed.email) setUserProfileUsername(parsed.email);
-            if (parsed.vipTier) setUserProfileVipTier(parsed.vipTier);
+    let isActive = true;
+    const restoreSession = async () => {
+      try {
+        const data = await AsyncStorage.getItem('cinema_vip_user_auth');
+        if (!isActive || !data) return;
+        const parsed = JSON.parse(data);
+        if (parsed?.isLoggedIn === true && typeof parsed.email === 'string') {
+          setIsUserLoggedIn(true);
+          if (typeof parsed.name === 'string' && parsed.name) setUserProfileName(parsed.name);
+          setUserProfileUsername(parsed.email);
+          if (typeof parsed.vipTier === 'string' && parsed.vipTier) setUserProfileVipTier(parsed.vipTier);
+          if (typeof parsed.vipExpiresAt === 'string' || parsed.vipExpiresAt === null) {
+            setUserProfileVipExpiresAt(parsed.vipExpiresAt);
           }
-        } catch (e) {}
+          if (Array.isArray(parsed.vipPaymentHistory)) {
+            setVipPaymentHistory(parsed.vipPaymentHistory.filter((record: any) => (
+              record
+              && typeof record.id === 'string'
+              && typeof record.plan === 'string'
+              && typeof record.amount === 'number'
+              && Number.isFinite(record.amount)
+              && record.amount >= 0
+              && typeof record.purchasedAt === 'string'
+              && Number.isFinite(Date.parse(record.purchasedAt))
+              && typeof record.expiresAt === 'string'
+              && Number.isFinite(Date.parse(record.expiresAt))
+              && ['completed', 'pending', 'failed', 'refunded'].includes(record.status)
+            )));
+          }
+          if (typeof parsed.avatar === 'string' && parsed.avatar) setUserProfileAvatar(parsed.avatar);
+          if (typeof parsed.bio === 'string') setUserProfileBio(parsed.bio);
+          if (parsed.verificationStatus === 'pending' || parsed.verificationStatus === 'verified') {
+            setAccountVerificationStatus(parsed.verificationStatus);
+          }
+        }
+      } catch (error) {
+        reportDebugError('Khôi phục hồ sơ', error);
+      } finally {
+        if (isActive) setAuthIsLoading(false);
       }
-    });
-  }, []);
+    };
+    void restoreSession();
+    return () => {
+      isActive = false;
+    };
+  }, [reportDebugError]);
 
-  const handleRegisterOrLogin = () => {
-    if (!authEmailInput.trim()) {
-      triggerToast('Vui lòng nhập địa chỉ Email!', 'Thiếu Thông Tin', 'warning');
+  const handleRegisterOrLogin = async () => {
+    if (authIsSubmitting) return;
+    const email = authEmailInput.trim().toLowerCase();
+    const emailIsValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+    setAuthEmailError(emailIsValid ? '' : 'Vui lòng nhập địa chỉ email hợp lệ.');
+    setAuthPasswordError(authPasswordInput.length >= 6 ? '' : 'Mật khẩu cần có ít nhất 6 ký tự.');
+    if (!emailIsValid || authPasswordInput.length < 6) {
+      triggerToast('Vui lòng kiểm tra lại email và mật khẩu.', 'Thông Tin Chưa Hợp Lệ', 'warning');
       return;
     }
-    if (!authPasswordInput || authPasswordInput.length < 6) {
-      triggerToast('Mật khẩu tối thiểu 6 ký tự!', 'Mật Khẩu Yếu', 'warning');
-      return;
-    }
-    const finalName = authNameInput.trim() || (authEmailInput.split('@')[0] || 'Thành Viên VIP');
-    const finalTier = authPlanTier === 'ultra_4k' ? 'VIP Kim Cương 4K Ultra HD' : 'VIP Cao Cấp HD';
-    
-    setUserProfileName(finalName);
-    setUserProfileUsername(authEmailInput.trim());
-    setUserProfileVipTier(finalTier);
-    setIsUserLoggedIn(true);
-
+    setAuthIsSubmitting(true);
+    const finalName = authMode === 'register'
+      ? authNameInput.trim().slice(0, 40) || email.split('@')[0] || 'Thành viên CineFree'
+      : email.split('@')[0] || 'Thành viên CineFree';
+    const finalTier = 'Thành viên CineFree';
     const authPayload = {
       isLoggedIn: true,
       name: finalName,
-      email: authEmailInput.trim(),
+      email,
       vipTier: finalTier,
-      avatar: authSelectedAvatar,
+      vipExpiresAt: null,
+      vipPaymentHistory: [],
+      avatar: userProfileAvatar,
+      bio: userProfileBio.trim().slice(0, 180),
       joinedAt: new Date().toLocaleDateString('vi-VN'),
     };
-    AsyncStorage.setItem('cinema_vip_user_auth', JSON.stringify(authPayload)).catch(() => {});
-    triggerToast(
-      authMode === 'register' ? `🎉 Chào mừng ${finalName} gia nhập Cinema VIP!` : `Chào mừng ${finalName} trở lại!`,
-      'Thành Công',
-      'success'
-    );
+    try {
+      await AsyncStorage.setItem('cinema_vip_user_auth', JSON.stringify(authPayload));
+      setUserProfileName(finalName);
+      setUserProfileUsername(email);
+      setUserProfileVipTier(finalTier);
+      setUserProfileVipExpiresAt(null);
+      setVipPaymentHistory([]);
+      setIsUserLoggedIn(true);
+      setAuthPasswordInput('');
+      setProfileSubSection('menu');
+      triggerToast(`Chào mừng ${finalName} đến với CineFree.`, 'Thành Công', 'success');
+    } catch (error) {
+      reportDebugError('Lưu hồ sơ', error);
+      triggerToast('Không thể lưu hồ sơ trên thiết bị. Vui lòng thử lại.', 'Có Lỗi', 'warning');
+    } finally {
+      setAuthIsSubmitting(false);
+    }
   };
 
-  const handleLogout = () => {
-    setIsUserLoggedIn(false);
-    AsyncStorage.removeItem('cinema_vip_user_auth').catch(() => {});
-    triggerToast('Đã đăng xuất khỏi tài khoản', 'Đăng Xuất', 'info');
+  const handleRequestAccountVerification = async () => {
+    if (accountVerificationStatus !== 'not_requested') return;
+    try {
+      const current = await AsyncStorage.getItem('cinema_vip_user_auth');
+      const savedProfile = current ? JSON.parse(current) : {};
+      await AsyncStorage.setItem('cinema_vip_user_auth', JSON.stringify({
+        ...savedProfile,
+        verificationStatus: 'pending',
+      }));
+      setAccountVerificationStatus('pending');
+      triggerToast('Đã ghi nhận yêu cầu trên thiết bị. Trạng thái admin duyệt sẽ được cập nhật sau.', 'Đang Chờ Duyệt', 'info');
+    } catch (error) {
+      reportDebugError('Lưu yêu cầu xác minh', error);
+      triggerToast('Không thể ghi nhận yêu cầu xác minh. Vui lòng thử lại.', 'Có Lỗi', 'warning');
+    }
+  };
+
+  const handlePublishDiscoverPost = async () => {
+    const text = discoverPostInput.trim();
+    if (!text || !requireUserLogin('đăng bài trong Khám Phá')) return;
+    if (!hasPaidDiscoverEntitlement && discoverPostsToday >= FREE_DAILY_DISCOVER_POST_LIMIT) {
+      triggerToast('Gói Free đã dùng hết 3 bài đăng hôm nay.', 'Đã Đạt Giới Hạn', 'warning');
+      return;
+    }
+    const post: DiscoverPost = {
+      id: `post-${Date.now()}`,
+      authorId: userProfileUsername.trim().toLowerCase(),
+      author: userProfileName,
+      text: text.slice(0, 500),
+      createdAt: new Date().toISOString(),
+      likes: 0,
+      liked: false,
+    };
+    const next = [post, ...discoverPosts].slice(0, 100);
+    try {
+      await AsyncStorage.setItem('cinefree_discover_posts', JSON.stringify(next));
+      setDiscoverPosts(next);
+      setDiscoverPostInput('');
+      triggerToast('Bài viết đã lưu trên thiết bị này.', 'Đã Đăng', 'success');
+    } catch (error) {
+      reportDebugError('Đăng bài Khám Phá', error);
+      triggerToast('Không thể lưu bài viết. Vui lòng thử lại.', 'Có Lỗi', 'warning');
+    }
+  };
+
+  const handleToggleDiscoverPostLike = async (postId: string) => {
+    if (!requireUserLogin('thích bài viết')) return;
+    const next = discoverPosts.map((post) => post.id !== postId ? post : {
+      ...post,
+      liked: !post.liked,
+      likes: Math.max(0, post.likes + (post.liked ? -1 : 1)),
+    });
+    try {
+      await AsyncStorage.setItem('cinefree_discover_posts', JSON.stringify(next));
+      setDiscoverPosts(next);
+    } catch (error) {
+      reportDebugError('Thích bài viết Khám Phá', error);
+      triggerToast('Không thể cập nhật lượt thích. Vui lòng thử lại.', 'Có Lỗi', 'warning');
+    }
+  };
+
+  const handleChooseProfileAvatar = async () => {
+    if (!hasPaidDiscoverEntitlement) {
+      triggerToast('Tải ảnh đại diện từ thiết bị chỉ dành cho gói VIP.', 'Yêu Cầu Gói VIP', 'info');
+      setProfileSubSection('vip');
+      setActiveMainTab('profile');
+      return;
+    }
+    if (profileAvatarIsLoading) return;
+    setProfileAvatarIsLoading(true);
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: 'image/*',
+        copyToCacheDirectory: true,
+        multiple: false,
+        base64: Platform.OS === 'web',
+      });
+      if (result.canceled) return;
+      const asset = result.assets[0];
+      if (asset.mimeType && !asset.mimeType.startsWith('image/')) {
+        triggerToast('Vui lòng chọn một tệp hình ảnh.', 'Tệp Không Hợp Lệ', 'warning');
+        return;
+      }
+      if (typeof asset.size === 'number' && asset.size > MAX_PROFILE_AVATAR_BYTES) {
+        triggerToast('Ảnh đại diện cần có dung lượng tối đa 1 MB.', 'Ảnh Quá Lớn', 'warning');
+        return;
+      }
+
+      const base64 = Platform.OS === 'web'
+        ? asset.base64
+        : await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.Base64 });
+      if (!base64) {
+        throw new Error('Không thể đọc nội dung ảnh đã chọn.');
+      }
+      if (Math.ceil(base64.length * 0.75) > MAX_PROFILE_AVATAR_BYTES) {
+        triggerToast('Ảnh đại diện cần có dung lượng tối đa 1 MB.', 'Ảnh Quá Lớn', 'warning');
+        return;
+      }
+      const mimeType = asset.mimeType || 'image/jpeg';
+      setUserProfileAvatar(`data:${mimeType};base64,${base64}`);
+      triggerToast('Đã chọn ảnh. Nhấn “Lưu hồ sơ” để lưu thay đổi.', 'Ảnh Đại Diện', 'success');
+    } catch (error) {
+      reportDebugError('Chọn ảnh đại diện', error);
+      triggerToast('Không thể đọc ảnh đã chọn. Vui lòng thử lại.', 'Có Lỗi', 'warning');
+    } finally {
+      setProfileAvatarIsLoading(false);
+    }
+  };
+
+  const openNotifications = () => {
+    const movieIds = newlyAddedMovies
+      .map((movie: any) => String(movie.code || movie.slug || movie.title || ''))
+      .filter(Boolean);
+    const nextReadIds = Array.from(new Set([...readMovieNotificationIds, ...movieIds]));
+    AsyncStorage.setItem('cinefree_read_movie_notifications', JSON.stringify(nextReadIds))
+      .then(() => setReadMovieNotificationIds(nextReadIds))
+      .catch((error) => reportDebugError('Lưu trạng thái thông báo', error));
+    setActiveMainTab('notifications');
+  };
+
+  const switchAuthMode = (mode: 'register' | 'login') => {
+    setAuthMode(mode);
+    setAuthPasswordInput('');
+    setAuthEmailError('');
+    setAuthPasswordError('');
+  };
+
+  const refreshCurrentDeviceDetails = () => {
+    setCurrentDeviceDetails(readCurrentDeviceDetails());
+    setDeviceInfoCheckedAt(new Date().toLocaleTimeString('vi-VN'));
+    triggerToast('Đã làm mới thông tin thiết bị hiện tại.', 'Thiết Bị', 'success');
+  };
+
+  const handleSaveProfile = async () => {
+    const name = userProfileName.trim().slice(0, 40);
+    if (!name) {
+      triggerToast('Tên hiển thị không được để trống.', 'Thiếu Thông Tin', 'warning');
+      setProfileSubSection('info');
+      return;
+    }
+    setProfileSaveIsLoading(true);
+    try {
+      const current = await AsyncStorage.getItem('cinema_vip_user_auth');
+      const savedProfile = current ? JSON.parse(current) : {};
+      await AsyncStorage.setItem('cinema_vip_user_auth', JSON.stringify({
+        ...savedProfile,
+        isLoggedIn: true,
+        name,
+        email: userProfileUsername,
+        vipTier: userProfileVipTier,
+        vipExpiresAt: userProfileVipExpiresAt,
+        vipPaymentHistory,
+        avatar: userProfileAvatar,
+        bio: userProfileBio.trim().slice(0, 180),
+      }));
+      setUserProfileName(name);
+      setUserProfileBio(userProfileBio.trim().slice(0, 180));
+      triggerToast('Hồ sơ đã được lưu trên thiết bị này.', 'Đã Lưu', 'success');
+    } catch (error) {
+      reportDebugError('Lưu hồ sơ', error);
+      triggerToast('Không thể lưu hồ sơ. Vui lòng thử lại.', 'Có Lỗi', 'warning');
+    } finally {
+      setProfileSaveIsLoading(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await AsyncStorage.removeItem('cinema_vip_user_auth');
+      if (watchRoomStep === 'room') handleLeaveWatchPartyRoom();
+      setIsUserLoggedIn(false);
+      setAccountVerificationStatus('not_requested');
+      setAuthPasswordInput('');
+      setProfileSubSection('menu');
+      setLibrarySubTab('scraper');
+      triggerToast('Đã đăng xuất khỏi CineFree.', 'Đăng Xuất', 'info');
+    } catch (error) {
+      reportDebugError('Đăng xuất', error);
+      triggerToast('Không thể xóa phiên trên thiết bị. Vui lòng thử lại.', 'Có Lỗi', 'warning');
+    }
   };
 
   // ── APP LOADING & USER PROFILE STATES ──
@@ -212,7 +734,7 @@ function CinemaApp() {
   const splashScaleAnim = useRef(new Animated.Value(0.92)).current;
   const splashPulseAnim = useRef(new Animated.Value(0.7)).current;
 
-  const [activeMainTab, setActiveMainTab] = useState<'home' | 'ranking' | 'search' | 'settings' | 'profile' | 'watchRoom'>('home');
+  const [activeMainTab, setActiveMainTab] = useState<'home' | 'discover' | 'notifications' | 'ranking' | 'search' | 'settings' | 'profile' | 'watchRoom'>('home');
   const [watchRoomStep, setWatchRoomStep] = useState<'lobby' | 'room'>('lobby');
   const [watchRoomLobbyTab, setWatchRoomLobbyTab] = useState<'create' | 'join'>('create');
   const [watchRoomCode, setWatchRoomCode] = useState<string>('');
@@ -252,7 +774,12 @@ function CinemaApp() {
   const [watchRoomMuted, setWatchRoomMuted] = useState<boolean>(true);
   const [watchRoomForceEmbed, setWatchRoomForceEmbed] = useState<boolean>(false);
   const watchRoomClientId = useRef<string>(`u_${Math.random().toString(36).slice(2, 9)}`).current;
-  const [librarySubTab, setLibrarySubTab] = useState<'scraper' | 'watchLater' | 'history' | 'favorites'>('watchLater');
+  const [librarySubTab, setLibrarySubTab] = useState<'scraper' | 'addMovie' | 'watchLater' | 'history' | 'favorites'>('scraper');
+  const [discoverPostInput, setDiscoverPostInput] = useState<string>('');
+  const [discoverPosts, setDiscoverPosts] = useState<DiscoverPost[]>([]);
+  const [readMovieNotificationIds, setReadMovieNotificationIds] = useState<string[]>([]);
+  const [notificationsPermissionGranted, setNotificationsPermissionGranted] = useState<boolean>(false);
+  const notificationPermissionRequestStartedRef = useRef<boolean>(false);
   const [watchLaterMovies, setWatchLaterMovies] = useState<Array<any>>([]);
   const [favoriteMovies, setFavoriteMovies] = useState<Array<any>>([]);
   const [customPlaylists, setCustomPlaylists] = useState<Array<{ id: string; name: string; movies: any[] }>>([]);
@@ -260,7 +787,10 @@ function CinemaApp() {
   const [newPlaylistNameInput, setNewPlaylistNameInput] = useState<string>('');
   const [showCreatePlaylistBox, setShowCreatePlaylistBox] = useState<boolean>(false);
   const [activeVipSlide, setActiveVipSlide] = useState<number>(0);
-  const [profileSubSection, setProfileSubSection] = useState<'menu' | 'vip' | 'theme' | 'info' | 'history'>('menu');
+  const [profileSubSection, setProfileSubSection] = useState<'menu' | 'vip' | 'theme' | 'info' | 'history' | 'security'>('menu');
+  const [currentDeviceDetails, setCurrentDeviceDetails] = useState<CurrentDeviceDetails>(readCurrentDeviceDetails);
+  const [deviceInfoCheckedAt, setDeviceInfoCheckedAt] = useState<string>(new Date().toLocaleTimeString('vi-VN'));
+  const [showLogoutAllDevicesConfirm, setShowLogoutAllDevicesConfirm] = useState<boolean>(false);
   const [themeMode, setThemeMode] = useState<'light' | 'dark' | 'auto'>('dark');
   const [systemTheme, setSystemTheme] = useState<'default' | 'christmas' | 'tet' | 'halloween' | 'cyberpunk' | 'valentine'>('christmas');
   const [homeSubTab, setHomeSubTab] = useState<'all' | 'new' | 'trending' | 'christmas' | 'single' | 'series'>('all');
@@ -292,6 +822,63 @@ function CinemaApp() {
     checking: false,
   });
   const [isRefreshingCatalog, setIsRefreshingCatalog] = useState<boolean>(false);
+
+  useEffect(() => {
+    const notifications = NativeNotifications;
+    if (!notifications) return;
+    if (notificationPermissionRequestStartedRef.current) return;
+    notificationPermissionRequestStartedRef.current = true;
+    let isActive = true;
+    const requestNotificationPermissionOnFirstLaunch = async () => {
+      try {
+        const [requestAttempted, currentPermission] = await Promise.all([
+          AsyncStorage.getItem(NOTIFICATION_PERMISSION_REQUESTED_KEY),
+          notifications.getPermissionsAsync(),
+        ]);
+        if (currentPermission.granted) {
+          if (isActive) setNotificationsPermissionGranted(true);
+          await AsyncStorage.setItem(NOTIFICATION_PERMISSION_REQUESTED_KEY, 'true');
+          return;
+        }
+
+        if (requestAttempted === 'true' || (!currentPermission.canAskAgain && currentPermission.status !== 'undetermined')) {
+          await AsyncStorage.setItem(NOTIFICATION_PERMISSION_REQUESTED_KEY, 'true');
+          return;
+        }
+
+        if (Platform.OS === 'android') {
+          await notifications.setNotificationChannelAsync('cinefree-updates', {
+            name: 'CineFree • Phim mới',
+            importance: notifications.AndroidImportance.HIGH,
+            vibrationPattern: [0, 250, 250, 250],
+            lightColor: '#0A84FF',
+          });
+        }
+
+        const permission = await notifications.requestPermissionsAsync();
+        await AsyncStorage.setItem(NOTIFICATION_PERMISSION_REQUESTED_KEY, 'true');
+        if (isActive) setNotificationsPermissionGranted(permission.granted);
+      } catch (error) {
+        notificationPermissionRequestStartedRef.current = false;
+        reportDebugError('Xin quyền thông báo', error);
+      }
+    };
+    void requestNotificationPermissionOnFirstLaunch();
+    return () => {
+      isActive = false;
+    };
+  }, [reportDebugError]);
+
+  useEffect(() => {
+    const notifications = NativeNotifications;
+    if (!notifications) return;
+    const subscription = notifications.addNotificationResponseReceivedListener((response) => {
+      if (response.notification.request.content.data?.screen === 'notifications') {
+        setActiveMainTab('notifications');
+      }
+    });
+    return () => subscription.remove();
+  }, []);
 
   useEffect(() => {
     AsyncStorage.getItem('cinema_app_settings').then((raw) => {
@@ -328,6 +915,22 @@ function CinemaApp() {
     AsyncStorage.getItem('cinema_custom_playlists').then((raw) => {
       if (raw) try { const p = JSON.parse(raw); if (Array.isArray(p)) setCustomPlaylists(p); } catch {}
     }).catch(() => {});
+    AsyncStorage.multiGet(['cinefree_discover_posts', 'cinefree_read_movie_notifications']).then((entries) => {
+      const postsRaw = entries.find(([key]) => key === 'cinefree_discover_posts')?.[1];
+      const readRaw = entries.find(([key]) => key === 'cinefree_read_movie_notifications')?.[1];
+      try {
+        if (postsRaw) {
+          const posts = JSON.parse(postsRaw);
+          if (Array.isArray(posts)) setDiscoverPosts(posts);
+        }
+        if (readRaw) {
+          const ids = JSON.parse(readRaw);
+          if (Array.isArray(ids)) setReadMovieNotificationIds(ids.filter((id): id is string => typeof id === 'string'));
+        }
+      } catch (error) {
+        reportDebugError('Khôi phục Khám Phá và thông báo', error);
+      }
+    }).catch((error) => reportDebugError('Đọc Khám Phá và thông báo', error));
   }, []);
 
   const persistAppSettings = (patch: Partial<{ themeMode: 'light' | 'dark' | 'auto'; systemTheme: 'default' | 'christmas' | 'tet' | 'halloween' | 'cyberpunk' | 'valentine'; fontSizeScale: 'small' | 'normal' | 'large'; isBoldText: boolean; appLanguage: 'vi' | 'en'; isLiquidGlassEnabled: boolean; defaultVideoQuality: any; preferredAudioLang: any; autoPlayNextEp: boolean; cinemaDarkPlayerMode: boolean; autoSkipIntro: boolean; dataSaverMode: boolean; wifiOnlyDownload: boolean; parentalPinEnabled: boolean; subtitleSize: any; defaultPlaybackSpeed: any }>) => {
@@ -354,6 +957,7 @@ function CinemaApp() {
   };
 
   const toggleWatchLaterItem = (movieItem: any) => {
+    if (!requireUserLogin('danh sách Xem Sau')) return;
     const key = movieItem?.code || movieItem?.slug || movieItem?.title;
     if (!key) return;
     const exists = watchLaterMovies.some((m: any) => (m.code || m.slug || m.title) === key);
@@ -405,52 +1009,42 @@ function CinemaApp() {
     if (isRefreshingCatalog) return;
     setIsRefreshingCatalog(true);
     try {
-      const res = await fetch(`https://phimapi.com/v1/api/danh-sach/phim-chieu-rap?page=1&limit=24&_t=${Date.now()}`, { cache: 'no-store' });
-      if (res.ok) {
-        const json = await res.json();
-        const items = json?.data?.items || [];
-        const mapped = items.map((it: any) => {
-          let pUrl = it.poster_url || '';
-          if (pUrl && !pUrl.startsWith('http')) pUrl = `https://phimimg.com/${pUrl.replace(/^\/+/, '')}`;
-          let tUrl = it.thumb_url || '';
-          if (tUrl && !tUrl.startsWith('http')) tUrl = `https://phimimg.com/${tUrl.replace(/^\/+/, '')}`;
-          return {
-            code: it.slug,
-            title: it.name,
-            image: pUrl || tUrl,
-            banner: tUrl || pUrl,
-            year: String(it.year || '2025'),
-            duration: it.time || '115 phút',
-            rating: it.tmdb?.vote_average ? String(it.tmdb.vote_average) : '9.2',
-            views: `${Math.floor(Math.random() * 45 + 15)}.000`,
-            chapter: it.episode_current || 'Full HD',
-            director: 'Đạo diễn Chiếu Rạp',
-            cast: it.origin_name || 'Diễn viên điện ảnh',
-            embedUrl: `https://player.phimapi.com/player/?url=https://s4.phim1280.tv/20240918/HifizysW/index.m3u8`,
-            streamUrl: `https://s4.phim1280.tv/20240918/HifizysW/index.m3u8`,
-            hlsUrl: `https://s4.phim1280.tv/20240918/HifizysW/index.m3u8`,
-          };
-        });
-        if (mapped.length > 0) {
-          setNewlyScrapedMovies((prev) => {
-            const newCodes = new Set(mapped.map((m: any) => m.code));
-            const rest = prev.filter((p: any) => !newCodes.has(p.code));
-            const updated = [...mapped, ...rest];
-            AsyncStorage.setItem('lockx_custom_scraped_movies', JSON.stringify(updated)).catch(() => {});
-            return updated;
-          });
-          triggerToast(`Đã cập nhật ${mapped.length} phim chiếu rạp mới nhất từ API!`, 'Làm Mới Kho Phim', 'success');
-        }
-      }
-    } catch {
-      triggerToast('Không thể kết nối máy chủ PhimAPI lúc này!', 'Lỗi Kết Nối', 'warning');
+      const backendMovies = await fetchBackendMovieCatalog();
+      setServerCatalogMovies(backendMovies);
+      setIsServerCatalogReady(backendMovies.length > 0);
+      await AsyncStorage.setItem(SERVER_MOVIE_CATALOG_CACHE_KEY, JSON.stringify(backendMovies));
+      void notifyAboutNewMovies(backendMovies);
+      triggerToast(`Đã đồng bộ ${backendMovies.length} phim dùng chung từ backend CineFree.`, 'Đồng Bộ Kho Phim', 'success');
+    } catch (error) {
+      console.warn('[CineFree Catalog Sync]', error);
+      triggerToast('Không kết nối được backend; đang giữ dữ liệu đã đồng bộ gần nhất.', 'Lỗi Đồng Bộ', 'warning');
     } finally {
       setIsRefreshingCatalog(false);
     }
   };
 
   const handleExportScrapedJson = () => {
-    const jsonStr = JSON.stringify(newlyScrapedMovies, null, 2);
+    const exportableMovies = allCatalogMovies.map((movie: any) => ({
+      code: String(movie.code || movie.slug || '').trim(),
+      title: String(movie.title || movie.name || '').trim(),
+      original_title: String(movie.original_title || movie.origin_name || '').trim(),
+      poster_url: String(movie.poster_url || movie.image || movie.poster || movie.thumb_url || '').trim(),
+      year: movie.year ? String(movie.year) : '',
+      description: String(movie.description || movie.content || '').trim(),
+      metadata: {
+        duration: String(movie.duration || movie.time || ''),
+        rating: String(movie.rating || ''),
+        chapter: String(movie.chapter || movie.episode_current || ''),
+        director: String(movie.director || ''),
+        cast: String(movie.cast || ''),
+        type: String(movie.type || ''),
+      },
+    })).filter((movie: any) => movie.code && movie.title);
+    const jsonStr = JSON.stringify({
+      format: 'cinefree-movie-catalog-v1',
+      exported_at: new Date().toISOString(),
+      movies: exportableMovies,
+    }, null, 2);
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
       navigator.clipboard.writeText(jsonStr).catch(() => {});
     }
@@ -460,21 +1054,90 @@ function CinemaApp() {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `cinema-scraped-${Date.now()}.json`;
+        a.download = `cinefree-movies-${Date.now()}.json`;
         a.click();
         URL.revokeObjectURL(url);
       } catch {}
     }
-    triggerToast(`Đã xuất ${newlyScrapedMovies.length} phim đã cào ra JSON & sao chép!`, 'Xuất Dữ Liệu', 'success');
+    triggerToast(`Đã xuất ${exportableMovies.length} phim và metadata (không gồm link phát) ra JSON!`, 'Xuất Dữ Liệu', 'success');
   };
   const [showAuthPassword, setShowAuthPassword] = useState<boolean>(false);
   const [rankingFilter, setRankingFilter] = useState<'trending' | 'rating' | 'views'>('trending');
   const [rankingTimeframe, setRankingTimeframe] = useState<'today' | 'week' | 'month' | 'all'>('week');
   const [userProfileName, setUserProfileName] = useState<string>('Quang Tuấn VIP');
   const [userProfileUsername, setUserProfileUsername] = useState<string>('@tuan_vip');
-  const [userProfileVipTier, setUserProfileVipTier] = useState<string>('VIP Kim Cương 4K');
+  const [userProfileVipTier, setUserProfileVipTier] = useState<string>('Thành viên CineFree');
+  const [userProfileVipExpiresAt, setUserProfileVipExpiresAt] = useState<string | null>(null);
+  const [vipPaymentHistory, setVipPaymentHistory] = useState<VipPaymentRecord[]>([]);
+  const [userProfileAvatar, setUserProfileAvatar] = useState<string>('preset:cinema');
   const [userProfileBio, setUserProfileBio] = useState<string>('Mê phim chiếu rạp, âm thanh vòm Dolby Atmos & rạp phim không giới hạn.');
-  const [userWatchHistory, setUserWatchHistory] = useState<Array<{ title: string; time: string; duration: string; poster: string }>>([
+  const vipExpiryTimestamp = userProfileVipExpiresAt ? Date.parse(userProfileVipExpiresAt) : Number.NaN;
+  const hasPaidDiscoverEntitlement = PAID_PROFILE_TIERS.has(userProfileVipTier)
+    && Number.isFinite(vipExpiryTimestamp)
+    && vipExpiryTimestamp > Date.now();
+  const todayDiscoverPosts = discoverPosts.filter((post) => {
+    const createdAt = new Date(post.createdAt);
+    if (Number.isNaN(createdAt.getTime()) || createdAt.toDateString() !== new Date().toDateString()) return false;
+    return post.authorId
+      ? post.authorId.toLowerCase() === userProfileUsername.trim().toLowerCase()
+      : post.author === userProfileName;
+  }).length;
+  const discoverPostsToday = todayDiscoverPosts;
+  const isFreeDiscoverPostLimitReached = isUserLoggedIn
+    && !hasPaidDiscoverEntitlement
+    && discoverPostsToday >= FREE_DAILY_DISCOVER_POST_LIMIT;
+
+  useEffect(() => {
+    if (authIsLoading || !PAID_PROFILE_TIERS.has(userProfileVipTier)) return;
+    const expiresAt = userProfileVipExpiresAt ? Date.parse(userProfileVipExpiresAt) : Number.NaN;
+    if (Number.isFinite(expiresAt) && expiresAt > Date.now()) {
+      let expiryTimer: ReturnType<typeof setTimeout>;
+      const handleExpiry = () => {
+        const remainingMs = expiresAt - Date.now();
+        if (remainingMs > 0) {
+          expiryTimer = setTimeout(handleExpiry, Math.min(remainingMs, 2_147_000_000));
+          return;
+        }
+        setUserProfileVipTier(FREE_MEMBER_TIER);
+        setUserProfileVipExpiresAt(null);
+        if (isUserLoggedIn) {
+          void AsyncStorage.getItem('cinema_vip_user_auth').then((current) => {
+            const profile = current ? JSON.parse(current) : {};
+            return AsyncStorage.setItem('cinema_vip_user_auth', JSON.stringify({
+              ...profile,
+              vipTier: FREE_MEMBER_TIER,
+              vipExpiresAt: null,
+            }));
+          }).catch((error) => reportDebugError('Hết hạn gói VIP', error));
+        }
+      };
+      expiryTimer = setTimeout(handleExpiry, Math.min(expiresAt - Date.now(), 2_147_000_000));
+      return () => clearTimeout(expiryTimer);
+    }
+
+    setUserProfileVipTier(FREE_MEMBER_TIER);
+    setUserProfileVipExpiresAt(null);
+    if (isUserLoggedIn) {
+      void AsyncStorage.getItem('cinema_vip_user_auth').then((current) => {
+        const profile = current ? JSON.parse(current) : {};
+        return AsyncStorage.setItem('cinema_vip_user_auth', JSON.stringify({
+          ...profile,
+          vipTier: FREE_MEMBER_TIER,
+          vipExpiresAt: null,
+        }));
+      }).catch((error) => reportDebugError('Cập nhật gói VIP hết hạn', error));
+    }
+  }, [authIsLoading, isUserLoggedIn, userProfileVipExpiresAt, userProfileVipTier, reportDebugError]);
+  const [userWatchHistory, setUserWatchHistory] = useState<Array<{
+    title: string;
+    time: string;
+    duration: string;
+    poster: string;
+    code?: string;
+    slug?: string;
+    streamUrl?: string;
+    embedUrl?: string;
+  }>>([
     { title: 'Nhà Bà Nữ', time: 'Hôm nay, 14:20', duration: '115 phút', poster: 'https://phimimg.com/upload/vod/20230922-1/8e7ee122a3ca993f858a005ab9b8211d.jpg' },
     { title: 'Mưa Đỏ', time: 'Hôm qua, 20:45', duration: '135 phút', poster: 'https://phimimg.com/upload/vod/20240825-1/9312ab6e902c5e67981bb2d63421bb90.jpg' },
     { title: 'Mai', time: '3 ngày trước', duration: '131 phút', poster: 'https://phimimg.com/upload/vod/20240810-1/df32fca8f4e66c6b45bb52eb8c15696d.jpg' },
@@ -487,13 +1150,13 @@ function CinemaApp() {
   };
 
   useEffect(() => {
-    // Start pulsing logo
-    Animated.loop(
+    const splashPulseLoop = Animated.loop(
       Animated.sequence([
         Animated.timing(splashPulseAnim, { toValue: 1.05, duration: 800, useNativeDriver: true }),
         Animated.timing(splashPulseAnim, { toValue: 0.95, duration: 800, useNativeDriver: true }),
       ])
-    ).start();
+    );
+    splashPulseLoop.start();
 
     Animated.spring(splashScaleAnim, {
       toValue: 1,
@@ -503,6 +1166,7 @@ function CinemaApp() {
     }).start();
 
     const splashTimer = setTimeout(() => {
+      splashPulseLoop.stop();
       Animated.timing(splashFadeAnim, {
         toValue: 0,
         duration: 500,
@@ -512,7 +1176,10 @@ function CinemaApp() {
       });
     }, 1600);
 
-    return () => clearTimeout(splashTimer);
+    return () => {
+      clearTimeout(splashTimer);
+      splashPulseLoop.stop();
+    };
   }, []);
 
   // Tự động trượt ngang danh sách Top 10 Thịnh Hành mỗi 3.2 giây
@@ -531,13 +1198,18 @@ function CinemaApp() {
 
   // Animation rơi tuyết (Giáng Sinh) / Hoa mai & Lì xì (Tết) + Pulse cho Theme/VIP Card
   useEffect(() => {
-    const pulseLoop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(themePulseAnim, { toValue: 1.03, duration: 1200, useNativeDriver: true }),
-        Animated.timing(themePulseAnim, { toValue: 1, duration: 1200, useNativeDriver: true }),
-      ])
-    );
-    pulseLoop.start();
+    const shouldPulseThemeCards = activeMainTab === 'profile'
+      && (profileSubSection === 'theme' || profileSubSection === 'vip');
+    let pulseLoop: Animated.CompositeAnimation | null = null;
+    if (shouldPulseThemeCards) {
+      pulseLoop = Animated.loop(
+        Animated.sequence([
+          Animated.timing(themePulseAnim, { toValue: 1.03, duration: 1200, useNativeDriver: true }),
+          Animated.timing(themePulseAnim, { toValue: 1, duration: 1200, useNativeDriver: true }),
+        ])
+      );
+      pulseLoop.start();
+    }
 
     let loops: Animated.CompositeAnimation[] = [];
     if (systemTheme !== 'default') {
@@ -558,10 +1230,10 @@ function CinemaApp() {
       });
     }
     return () => {
-      pulseLoop.stop();
+      pulseLoop?.stop();
       loops.forEach((l) => l.stop());
     };
-  }, [systemTheme]);
+  }, [activeMainTab, profileSubSection, systemTheme]);
 
   const isLight = themeMode === 'light' || (themeMode === 'auto' && systemColorScheme === 'light');
   const THEME_PALETTES = {
@@ -602,6 +1274,18 @@ function CinemaApp() {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 3000);
   };
+  const requireUserLogin = (feature: string) => {
+    if (authIsLoading) {
+      triggerToast('Đang khôi phục hồ sơ trên thiết bị. Vui lòng thử lại sau giây lát.', 'Đang Tải', 'info');
+      return false;
+    }
+    if (isUserLoggedIn) return true;
+    setAuthMode('login');
+    setProfileSubSection('menu');
+    setActiveMainTab('profile');
+    triggerToast(`Đăng nhập để sử dụng ${feature}.`, 'Cần Đăng Nhập', 'info');
+    return false;
+  };
   const triggerDevToast = (title: string, msg: string, icon?: string, color?: string, tag?: string) => {
     triggerToast(msg, title);
   };
@@ -641,7 +1325,15 @@ function CinemaApp() {
   };
   const [scraperMovieNameInput, setScraperMovieNameInput] = useState<string>('');
   const [scrapeFilterMode, setScrapeFilterMode] = useState<'title' | 'all'>('title');
+  const [autoAddRegion, setAutoAddRegion] = useState<'random' | 'international' | 'vietnam'>('random');
+  const [autoAddBatchSize, setAutoAddBatchSize] = useState<5 | 10 | 20>(5);
+  const [autoAddIsRunning, setAutoAddIsRunning] = useState<boolean>(false);
+  const [autoAddIsBusy, setAutoAddIsBusy] = useState<boolean>(false);
+  const [autoAddStatus, setAutoAddStatus] = useState<string>('');
+  const autoAddTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoAddInFlightRef = useRef<boolean>(false);
   const [isScraping, setIsScraping] = useState<boolean>(false);
+  const [scrapingMovieTitle, setScrapingMovieTitle] = useState<string>('');
   const [scrapingStepText, setScrapingStepText] = useState<string>('');
   const [scrapingProgressPercent, setScrapingProgressPercent] = useState<number>(0);
   const [crawlDurationMode, setCrawlDurationMode] = useState<'1m' | '3m' | '5m'>('1m');
@@ -661,6 +1353,8 @@ function CinemaApp() {
     embedUrl: string;
   }>>([]);
   const [newlyScrapedMovies, setNewlyScrapedMovies] = useState<Array<any>>([]);
+  const [serverCatalogMovies, setServerCatalogMovies] = useState<Array<any>>([]);
+  const [isServerCatalogReady, setIsServerCatalogReady] = useState<boolean>(false);
   const [scrapedResult, setScrapedResult] = useState<{
     title: string;
     platform: 'gg' | 'tiktok' | 'ytb';
@@ -702,7 +1396,15 @@ function CinemaApp() {
   const [previewVideoUrl, setPreviewVideoUrl] = useState<string>('');
   const [previewVideoTitle, setPreviewVideoTitle] = useState<string>('');
   const [previewEmbedUrl, setPreviewEmbedUrl] = useState<string>('');
-  const [previewPlayerMode, setPreviewPlayerMode] = useState<'stream' | 'embed'>('stream');
+  const [previewEpisodes, setPreviewEpisodes] = useState<Array<{ label: string; m3u8: string; embed: string; serverName: string }>>([]);
+  const [previewSelectedEpisode, setPreviewSelectedEpisode] = useState<number>(0);
+const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' | 'dub'>('all');
+  const [previewPlayerMode, setPreviewPlayerMode] = useState<'stream' | 'embed'>('embed');
+  const [previewPlaybackError, setPreviewPlaybackError] = useState<string>('');
+  const [isRefreshingPlaybackSource, setIsRefreshingPlaybackSource] = useState<boolean>(false);
+  const [previewPlaybackRevision, setPreviewPlaybackRevision] = useState<number>(0);
+  const playerDetailRequestIdRef = useRef<number>(0);
+  const previewHlsInstanceRef = useRef<any>(null);
   const nativeWebViewRef = useRef<any>(null);
 
   // Báo Cáo Phim Lỗi State
@@ -720,7 +1422,72 @@ function CinemaApp() {
   const [isEditingPlayerUrl, setIsEditingPlayerUrl] = useState<boolean>(false);
   const [editPlayerStreamInput, setEditPlayerStreamInput] = useState<string>('');
   const [editPlayerEmbedInput, setEditPlayerEmbedInput] = useState<string>('');
-  const [playerTab, setPlayerTab] = useState<'episodes' | 'similar' | 'comments'>('comments');
+  const [playerTab, setPlayerTab] = useState<'episodes' | 'server' | 'similar' | 'comments'>('episodes');
+  const [faceIdEnabled, setFaceIdEnabled] = useState<boolean>(false);
+
+  useEffect(() => {
+    void AsyncStorage.getItem('cinefree_face_id_enabled').then((val) => {
+      if (val === 'true') setFaceIdEnabled(true);
+    }).catch(() => {});
+  }, []);
+
+  const toggleFaceIdSetting = async (nextVal: boolean) => {
+    if (nextVal && Platform.OS !== 'web') {
+      try {
+        const LocalAuth = require('expo-local-authentication');
+        const hasHw = await LocalAuth.hasHardwareAsync();
+        const isEnrolled = await LocalAuth.isEnrolledAsync();
+        if (!hasHw || !isEnrolled) {
+          triggerToast('Thiết bị chưa bật Face ID / Touch ID trong cài đặt hệ thống.', 'Không khả dụng', 'warning');
+          return;
+        }
+        const res = await LocalAuth.authenticateAsync({ promptMessage: 'Xác nhận Face ID để kích hoạt' });
+        if (!res.success) {
+          triggerToast('Xác thực Face ID chưa thành công.', 'Đã Hủy', 'info');
+          return;
+        }
+      } catch {
+        // Fallback if native module unavailable
+      }
+    }
+    setFaceIdEnabled(nextVal);
+    void AsyncStorage.setItem('cinefree_face_id_enabled', nextVal ? 'true' : 'false').catch(() => {});
+    triggerToast(
+      nextVal ? 'Đã bật đăng nhập nhanh bằng Face ID.' : 'Đã tắt đăng nhập bằng Face ID.',
+      'Bảo Mật Face ID',
+      nextVal ? 'success' : 'info'
+    );
+  };
+
+  const handleFaceIdLogin = async () => {
+    if (!faceIdEnabled) {
+      triggerToast('Vui lòng bật Face ID trong Cài Đặt trước khi sử dụng.', 'Chưa Bật Face ID', 'info');
+      return;
+    }
+    if (Platform.OS !== 'web') {
+      try {
+        const LocalAuth = require('expo-local-authentication');
+        const res = await LocalAuth.authenticateAsync({ promptMessage: 'Đăng nhập CineFree bằng Face ID' });
+        if (!res.success) {
+          triggerToast('Xác thực Face ID thất bại.', 'Lỗi Face ID', 'error');
+          return;
+        }
+      } catch {
+        // Fallback
+      }
+    }
+    const savedRaw = await AsyncStorage.getItem(USER_PROFILE_STORAGE_KEY).catch(() => null);
+    const savedProfile = savedRaw ? JSON.parse(savedRaw) : null;
+    const nextUser = {
+      isLoggedIn: true,
+      name: savedProfile?.name || 'Thành viên Face ID',
+      email: savedProfile?.email || 'faceid@cinefree.app',
+      avatar: savedProfile?.avatar || '',
+    };
+    setUserProfile(nextUser);
+    void AsyncStorage.setItem(USER_PROFILE_STORAGE_KEY, JSON.stringify(nextUser)).catch(() => {});
+    triggerToast('Đăng nhập thành công bằng Face ID!', 'Chào Mừng Trở Lại', 'success');
+  };
   const [isSynopsisExpanded, setIsSynopsisExpanded] = useState<boolean>(false);
   const [isSavedMovie, setIsSavedMovie] = useState<boolean>(false);
   const [isLikedMovie, setIsLikedMovie] = useState<boolean>(false);
@@ -800,7 +1567,7 @@ function CinemaApp() {
     createdAt: string;
   }>>([
     { id: 'room-1', name: '🎬 Phòng Tối Nét', movieTitle: 'Mai', moviePoster: 'https://phimimg.com/upload/vod/20230922-1/8e7ee122a3ca993f858a005ab9b8211d.jpg', hostName: 'admin', memberCount: 12, isLive: true, streamUrl: '', embedUrl: '', createdAt: new Date().toISOString() },
-    { id: 'room-2', name: '🍿 Xem Chung Cuối Tuần', movieTitle: 'Đào, Phở và Piano', moviePoster: 'https://ghienphimz.mom/uploads/dao-pho-va-piano.jpg', hostName: 'lockx_vip', memberCount: 7, isLive: true, streamUrl: '', embedUrl: '', createdAt: new Date().toISOString() },
+    { id: 'room-2', name: '🍿 Xem Chung Cuối Tuần', movieTitle: 'Đào, Phở và Piano', moviePoster: 'https://ghienphimz.mom/uploads/dao-pho-va-piano.jpg', hostName: 'cinefree_guest', memberCount: 7, isLive: true, streamUrl: '', embedUrl: '', createdAt: new Date().toISOString() },
   ]);
   const [showCreateRoomModal, setShowCreateRoomModal] = useState<boolean>(false);
   const [createRoomName, setCreateRoomName] = useState<string>('');
@@ -818,36 +1585,6 @@ function CinemaApp() {
 
   // 1. Cào Nhạc & Audio Hub (Spotify, SoundCloud, Zing MP3)
 
-  const styles = StyleSheet.create({
-    fullScreenNavBar: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      paddingHorizontal: 16,
-      paddingVertical: 14,
-      borderBottomWidth: 0.5,
-      borderBottomColor: '#2C2C2E',
-      backgroundColor: '#000000',
-    },
-    fullScreenNavBtn: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 4,
-      minWidth: 60,
-    },
-    fullScreenNavBtnText: {
-      color: '#E50914',
-      fontSize: 16,
-      fontWeight: '500',
-    },
-    fullScreenNavTitle: {
-      color: '#FFFFFF',
-      fontSize: 17,
-      fontWeight: '600',
-      flex: 1,
-      textAlign: 'center',
-    },
-  });
   // Danh sách toàn bộ phim Việt Nam thực tế cào từ ghienphimz.mom (Xem tất cả)
   const REAL_GHINPHIMZ_VN_MOVIES = [
     {
@@ -1930,6 +2667,7 @@ function CinemaApp() {
 
   // Danh sách tổng hợp toàn bộ phim (Chỉ giữ phim có ảnh poster thật hợp lệ, ưu tiên phim mới nhất từ PhimAPI)
   const allCatalogMovies = useMemo(() => {
+    if (isServerCatalogReady) return serverCatalogMovies;
     const seen = new Set<string>();
     const result: any[] = [];
     const verifiedStatic = [...CINEMA_FEATURED_BANNERS, ...NEW_VN_CANDIDATE_MOVIES, ...REAL_GHINPHIMZ_VN_MOVIES].filter(
@@ -1942,60 +2680,148 @@ function CinemaApp() {
       result.push(m);
     }
     return result;
+  }, [isServerCatalogReady, newlyScrapedMovies, serverCatalogMovies]);
+  const newlyAddedMovies = useMemo(() => {
+    const seen = new Set<string>();
+    return newlyScrapedMovies.filter((movie: any) => {
+      const id = String(movie.code || movie.slug || movie.title || '').trim();
+      if (!id || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
   }, [newlyScrapedMovies]);
+  const unreadMovieNotifications = newlyAddedMovies.filter((movie: any) => {
+    const id = String(movie.code || movie.slug || movie.title || '');
+    return id && !readMovieNotificationIds.includes(id);
+  });
 
-  // Tự động tải danh sách phim mới cập nhật & chiếu rạp thật từ PhimAPI ngay khi mở app (KHÔNG gán nhầm link phim khác)
+  const notifyAboutNewMovies = async (movies: any[]) => {
+    const notifications = NativeNotifications;
+    if (!notifications || movies.length === 0) return;
+    try {
+      const uniqueMovies = Array.from(new Map(
+        movies
+          .map((movie) => [String(movie.code || movie.slug || movie.title || '').trim(), movie] as const)
+          .filter(([id]) => Boolean(id))
+      ).entries()).map(([id, movie]) => ({ id, movie }));
+      const knownRaw = await AsyncStorage.getItem(KNOWN_NOTIFICATION_MOVIE_IDS_KEY);
+      const incomingIds = uniqueMovies.map(({ id }) => id);
+      if (knownRaw === null) {
+        await AsyncStorage.setItem(KNOWN_NOTIFICATION_MOVIE_IDS_KEY, JSON.stringify(incomingIds.slice(0, 500)));
+        return;
+      }
+
+      const parsedKnownIds: unknown = JSON.parse(knownRaw);
+      if (!Array.isArray(parsedKnownIds) || parsedKnownIds.some((id) => typeof id !== 'string')) {
+        throw new Error('Dữ liệu đánh dấu phim đã thông báo không hợp lệ.');
+      }
+      const knownIds = new Set(parsedKnownIds as string[]);
+      const freshMovies = uniqueMovies.filter(({ id }) => !knownIds.has(id));
+      if (freshMovies.length === 0) return;
+
+      const permission = await notifications.getPermissionsAsync();
+      if (permission.granted) {
+        const firstTitle = String(freshMovies[0].movie.title || freshMovies[0].movie.name || 'Phim mới');
+        const body = freshMovies.length === 1
+          ? `${firstTitle} vừa được thêm vào CineFree.`
+          : `Có ${freshMovies.length} phim mới trong CineFree, trong đó có ${firstTitle}.`;
+        await notifications.scheduleNotificationAsync({
+          content: {
+            title: 'Phim mới trên CineFree',
+            body,
+            sound: 'default',
+            data: { screen: 'notifications' },
+          },
+          trigger: null,
+        });
+      }
+
+      const nextKnownIds = Array.from(new Set([...freshMovies.map(({ id }) => id), ...parsedKnownIds as string[]])).slice(0, 500);
+      await AsyncStorage.setItem(KNOWN_NOTIFICATION_MOVIE_IDS_KEY, JSON.stringify(nextKnownIds));
+    } catch (error) {
+      reportDebugError('Thông báo phim mới', error);
+    }
+  };
+
+  // Backend is the shared source of truth; each install seeds its local catalog once.
   useEffect(() => {
     let isMounted = true;
-    const fetchLiveCinemaMovies = async () => {
+    let isSyncingBackendCatalog = false;
+    const syncBackendCatalog = async () => {
+      if (isSyncingBackendCatalog) return;
+      isSyncingBackendCatalog = true;
       try {
-        const [resNew, resRap] = await Promise.all([
-          fetch('https://phimapi.com/danh-sach/phim-moi-cap-nhat?page=1').catch(() => null),
-          fetch('https://phimapi.com/v1/api/danh-sach/phim-chieu-rap?page=1&limit=24').catch(() => null),
-        ]);
-        const collectItems: any[] = [];
-        if (resNew && resNew.ok) {
-          const j1 = await resNew.json();
-          if (Array.isArray(j1?.items)) collectItems.push(...j1.items);
+        let backendMovies = await fetchBackendMovieCatalog();
+        if (!isMounted) return;
+        if (backendMovies.length === 0) {
+          setServerCatalogMovies([]);
+          setIsServerCatalogReady(false);
+          await AsyncStorage.removeItem(SERVER_MOVIE_CATALOG_CACHE_KEY);
+          return;
         }
-        if (resRap && resRap.ok) {
-          const j2 = await resRap.json();
-          if (Array.isArray(j2?.data?.items)) collectItems.push(...j2.data.items);
-        }
-        const mapped = collectItems.map((it: any) => {
-          let pUrl = it.poster_url || '';
-          if (pUrl && !pUrl.startsWith('http')) pUrl = `https://phimimg.com/${pUrl.replace(/^\/+/, '')}`;
-          let tUrl = it.thumb_url || '';
-          if (tUrl && !tUrl.startsWith('http')) tUrl = `https://phimimg.com/${tUrl.replace(/^\/+/, '')}`;
-          return {
-            code: it.slug,
-            slug: it.slug,
-            title: it.name,
-            image: pUrl || tUrl,
-            banner: tUrl || pUrl,
-            year: String(it.year || '2025'),
-            duration: it.time || '115 phút',
-            rating: it.tmdb?.vote_average ? Number(it.tmdb.vote_average).toFixed(1) : '8.8',
-            views: `${Math.floor(Math.random() * 45 + 15)}.000`,
-            chapter: it.episode_current || 'Full HD',
-            director: 'Đạo diễn Điện Ảnh',
-            cast: it.origin_name || it.name,
-            embedUrl: '',
-            streamUrl: '',
-            hlsUrl: '',
-          };
-        });
-        if (isMounted && mapped.length > 0) {
-          setNewlyScrapedMovies((prev) => {
-            const existing = new Set(prev.map((p) => p.code));
-            const fresh = mapped.filter((m: any) => m.code && !existing.has(m.code));
-            return [...fresh, ...prev];
-          });
-        }
-      } catch {}
+        setServerCatalogMovies(backendMovies);
+        setIsServerCatalogReady(true);
+        await AsyncStorage.setItem(SERVER_MOVIE_CATALOG_CACHE_KEY, JSON.stringify(backendMovies));
+        void notifyAboutNewMovies(backendMovies);
+      } catch (error) {
+        console.warn('[CineFree Catalog Sync]', error);
+      } finally {
+        isSyncingBackendCatalog = false;
+      }
     };
-    fetchLiveCinemaMovies();
-    return () => { isMounted = false; };
+    const hydrateAndSyncBackendCatalog = async () => {
+      try {
+        const cached = await AsyncStorage.getItem(SERVER_MOVIE_CATALOG_CACHE_KEY);
+        if (cached) {
+          const parsed: unknown = JSON.parse(cached);
+          if (Array.isArray(parsed) && parsed.every((movie) =>
+            movie && typeof movie.code === 'string' && typeof movie.title === 'string'
+          )) {
+            if (isMounted && parsed.length > 0) {
+              setServerCatalogMovies(parsed);
+              setIsServerCatalogReady(true);
+            }
+          } else {
+            throw new Error('Dữ liệu catalog backend đã lưu trên thiết bị không hợp lệ.');
+          }
+        }
+      } catch (error) {
+        console.warn('[CineFree Catalog Cache]', error);
+      }
+      try {
+        const seeded = await AsyncStorage.getItem(SERVER_MOVIE_CATALOG_SEEDED_KEY);
+        const savedLocalRaw = await AsyncStorage.getItem('cinefree_custom_scraped_movies');
+        let savedLocalMovies: any[] = [];
+        if (savedLocalRaw) {
+          const parsed: unknown = JSON.parse(savedLocalRaw);
+          if (!Array.isArray(parsed) || parsed.some((movie) =>
+            !movie || typeof movie !== 'object' || typeof movie.title !== 'string'
+          )) {
+            throw new Error('Dữ liệu phim cào đã lưu trên thiết bị không hợp lệ.');
+          }
+          savedLocalMovies = parsed;
+          if (isMounted) setNewlyScrapedMovies(savedLocalMovies);
+        }
+        const seedMovies = Array.from(new Map(
+          [...savedLocalMovies, ...allCatalogMovies]
+            .map((movie: any) => [String(movie.code || movie.slug || '').trim(), movie] as const)
+            .filter(([slug, movie]) => slug && String(movie.title || movie.name || '').trim())
+        ).values());
+        if (seeded !== 'true' && seedMovies.length > 0) {
+          await syncMovieMetadataToBackend(seedMovies);
+          await AsyncStorage.setItem(SERVER_MOVIE_CATALOG_SEEDED_KEY, 'true');
+        }
+      } catch (error) {
+        console.warn('[CineFree Catalog Seed]', error);
+      }
+      await syncBackendCatalog();
+    };
+    void hydrateAndSyncBackendCatalog();
+    const syncInterval = setInterval(() => { void syncBackendCatalog(); }, 60_000);
+    return () => {
+      isMounted = false;
+      clearInterval(syncInterval);
+    };
   }, []);
 
   // Danh sách phim lọc cho Trang Kho Phim Việt Nam (Có tìm kiếm + bộ lọc)
@@ -2063,12 +2889,13 @@ function CinemaApp() {
   };
 
   // Hoàn tất bóc tách dữ liệu (hết giờ hoặc người dùng bấm Hoàn tất ngay)
-  const finishScrapingProcess = (targetRawUrl?: string, newlyDiscovered?: any[], matchedMovie?: any) => {
+  const finishScrapingProcess = (targetRawUrl?: string, newlyDiscovered?: any[], matchedMovie?: any, syncSharedCatalog = false) => {
     if (crawlIntervalRef.current) {
       clearInterval(crawlIntervalRef.current);
       crawlIntervalRef.current = null;
     }
     setIsScraping(false);
+    setScrapingMovieTitle('');
     setScrapingProgressPercent(100);
     setCrawlRemainingSec(0);
     setScrapedThumbnailFailed(false);
@@ -2091,19 +2918,28 @@ function CinemaApp() {
       return;
     }
 
+    if (syncSharedCatalog) {
+      const scrapedMovies = newlyDiscovered && newlyDiscovered.length > 0 ? newlyDiscovered : [targetMovie];
+      void syncMovieMetadataToBackend(scrapedMovies)
+        .then(() => console.info('[CineFree Catalog Sync] User-scraped movie metadata submitted.'))
+        .catch((error) => console.warn('[CineFree Catalog Sync]', error));
+    }
+
     if (newlyDiscovered && newlyDiscovered.length > 0) {
+      void notifyAboutNewMovies(newlyDiscovered);
       setNewlyScrapedMovies((prev) => {
         const newCodes = new Set(newlyDiscovered.map((m: any) => m.code));
         const filteredPrev = prev.filter((m: any) => !newCodes.has(m.code));
         const updated = [...newlyDiscovered, ...filteredPrev];
-        AsyncStorage.setItem('lockx_custom_scraped_movies', JSON.stringify(updated)).catch(() => {});
+        AsyncStorage.setItem('cinefree_custom_scraped_movies', JSON.stringify(updated)).catch(() => {});
         return updated;
       });
     } else if (targetMovie) {
+      void notifyAboutNewMovies([targetMovie]);
       setNewlyScrapedMovies((prev) => {
         const filteredPrev = prev.filter((m: any) => m.code !== targetMovie.code);
         const updated = [targetMovie, ...filteredPrev];
-        AsyncStorage.setItem('lockx_custom_scraped_movies', JSON.stringify(updated)).catch(() => {});
+        AsyncStorage.setItem('cinefree_custom_scraped_movies', JSON.stringify(updated)).catch(() => {});
         return updated;
       });
     }
@@ -2176,7 +3012,15 @@ function CinemaApp() {
           .replace(/đ/g, 'd')
           .replace(/Đ/g, 'D');
 
-      const normQuery = normText(cleanQuery);
+      const normMovieTitle = (s: string) =>
+        String(s || '')
+          .normalize('NFC')
+          .toLocaleLowerCase('vi')
+          .replace(/[(),.:;!?'"\/_–—-]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      const normQuery = normMovieTitle(cleanQuery);
       const queryWords = normQuery.split(/\s+/).filter(Boolean);
       const querySlug = queryWords.join('-');
       const rawWebInput = (targetWebUrl || '').trim();
@@ -2187,9 +3031,9 @@ function CinemaApp() {
 
       // Kiểm tra khớp chặt: tất cả các từ trong tên phim người dùng nhập đều phải xuất hiện
       const isStrictMatch = (name: string, originName?: string, slug?: string) => {
-        const nName = normText(name);
-        const nOrigin = normText(originName || '');
-        const nSlug = (slug || '').toLowerCase();
+        const nName = normMovieTitle(name);
+        const nOrigin = normMovieTitle(originName || '');
+        const nSlug = normMovieTitle((slug || '').replace(/-/g, ' '));
         if (nName === normQuery || nOrigin === normQuery || nSlug === querySlug) return true;
         if (queryWords.length === 0) return false;
         const combined = `${nName} ${nOrigin} ${nSlug.replace(/-/g, ' ')}`;
@@ -2328,20 +3172,21 @@ function CinemaApp() {
 
       // 2. Truy vấn các API live có hỗ trợ CORS/JSON trực tiếp (OPhim, PhimAPI, NguonC)
       type CandidateSource = { source: 'phimapi' | 'ophim' | 'nguonc'; items: any[]; imgBase: string };
+      const searchKeyword = movieTitle.includes(' - ') ? movieTitle.split(' - ')[0].trim() : movieTitle;
       const endpoints: Array<{ source: 'phimapi' | 'ophim' | 'nguonc'; url: string; imgBase: string }> = [
         {
           source: 'phimapi',
-          url: `https://phimapi.com/v1/api/tim-kiem?keyword=${encodeURIComponent(movieTitle)}&limit=20&_t=${Date.now()}`,
+          url: `https://phimapi.com/v1/api/tim-kiem?keyword=${encodeURIComponent(searchKeyword)}&limit=20&_t=${Date.now()}`,
           imgBase: 'https://phimimg.com/',
         },
         {
           source: 'ophim',
-          url: `https://ophim1.com/v1/api/tim-kiem?keyword=${encodeURIComponent(movieTitle)}&_t=${Date.now()}`,
+          url: `https://ophim1.com/v1/api/tim-kiem?keyword=${encodeURIComponent(searchKeyword)}&_t=${Date.now()}`,
           imgBase: 'https://img.ophim.live/uploads/movies/',
         },
         {
           source: 'nguonc',
-          url: `https://phim.nguonc.com/api/films/search?keyword=${encodeURIComponent(movieTitle)}`,
+          url: `https://phim.nguonc.com/api/films/search?keyword=${encodeURIComponent(searchKeyword)}`,
           imgBase: '',
         },
       ];
@@ -2352,119 +3197,216 @@ function CinemaApp() {
         endpoints.sort((a, b) => (a.source === 'nguonc' ? -1 : b.source === 'nguonc' ? 1 : 0));
       }
 
-      let matchedSource: CandidateSource | null = null;
-      let exactItem: any = null;
+      const candidateMatches: Array<{ source: 'phimapi' | 'ophim' | 'nguonc'; items: any[]; imgBase: string; exactItem: any }> = [];
 
       for (const ep of endpoints) {
         try {
-          const res = await fetchWithTimeout(ep.url, 4000);
+          const res = await fetchWithTimeout(ep.url, 5500);
           if (!res.ok) continue;
           const data = await res.json();
           const rawItems: any[] = data?.data?.items || data?.items || [];
-          if (!rawItems.length) continue;
+          const itemsArr = Array.isArray(rawItems) ? rawItems : Object.values(rawItems);
+          if (!itemsArr.length) continue;
 
-          const strictMatches = rawItems.filter((it: any) => isStrictMatch(it.name || '', it.origin_name || '', it.slug || ''));
+          const strictMatches = itemsArr.filter((it: any) => isStrictMatch(it?.name || '', it?.origin_name || '', it?.slug || ''));
           if (strictMatches.length > 0) {
-            exactItem =
+            const picked =
               strictMatches.find((it: any) => normText(it.name) === normQuery || normText(it.origin_name) === normQuery || (it.slug || '').toLowerCase() === querySlug) ||
               strictMatches[0];
-            matchedSource = { source: ep.source, items: strictMatches, imgBase: ep.imgBase };
-            break;
+            candidateMatches.push({ source: ep.source, items: strictMatches, imgBase: ep.imgBase, exactItem: picked });
           }
         } catch {}
       }
 
-      if (!matchedSource || !exactItem) {
+      // Nếu tìm kiếm không khớp, thử gọi trực tiếp bằng slug chuẩn hóa trên cả 3 API
+      if (candidateMatches.length === 0 && querySlug) {
+        const directSlugUrls: Array<{ source: 'phimapi' | 'ophim' | 'nguonc'; url: string; imgBase: string }> = [
+          { source: 'phimapi', url: `https://phimapi.com/phim/${querySlug}?_t=${Date.now()}`, imgBase: 'https://phimimg.com/' },
+          { source: 'ophim', url: `https://ophim1.com/v1/api/phim/${querySlug}?_t=${Date.now()}`, imgBase: 'https://img.ophim.live/uploads/movies/' },
+          { source: 'nguonc', url: `https://phim.nguonc.com/api/film/${querySlug}`, imgBase: '' },
+        ];
+        for (const dEp of directSlugUrls) {
+          try {
+            const dRes = await fetchWithTimeout(dEp.url, 4500);
+            if (!dRes.ok) continue;
+            const dJson = await dRes.json();
+            const mv = dJson?.data?.item || dJson?.movie;
+            if (mv && (mv.slug || mv.name)) {
+              const directIt = {
+                slug: mv.slug || querySlug,
+                name: mv.name || movieTitle.trim(),
+                origin_name: mv.origin_name || '',
+                year: mv.year || '',
+                type: mv.type || '',
+                poster_url: mv.poster_url || mv.thumb_url || '',
+                category: mv.category,
+                country: mv.country,
+                quality: mv.quality,
+                lang: mv.lang,
+              };
+              candidateMatches.push({ source: dEp.source, items: [directIt], imgBase: dEp.imgBase, exactItem: directIt });
+            }
+          } catch {}
+        }
+      }
+
+      if (candidateMatches.length === 0) {
         return { notFound: true, count: 0, searchResults: [], similarItems: [] };
       }
 
-      const mappedLiveList = matchedSource.items.map((it: any) => {
-        let pUrl = it?.poster_url || it?.thumb_url || '';
-        if (pUrl && !pUrl.startsWith('http') && matchedSource!.imgBase) {
-          pUrl = `${matchedSource!.imgBase}${pUrl.replace(/^\/+/, '')}`;
-        }
-        return {
-          slug: it.slug,
-          name: it.name,
-          year: it.year,
-          type: it.type,
-          poster_url: pUrl || 'https://phimimg.com/upload/vod/20230922-1/8e7ee122a3ca993f858a005ab9b8211d.jpg',
-        };
-      });
+      let firstMetadataFallback: any = null;
+      for (const candidate of candidateMatches) {
+        const matchedSource: CandidateSource = { source: candidate.source, items: candidate.items, imgBase: candidate.imgBase };
+        const exactItem = candidate.exactItem;
 
-      const detailUrl =
-        matchedSource.source === 'ophim'
-          ? `https://ophim1.com/v1/api/phim/${exactItem.slug}?_t=${Date.now()}`
-          : matchedSource.source === 'nguonc'
-            ? `https://phim.nguonc.com/api/film/${exactItem.slug}`
-            : `https://phimapi.com/phim/${exactItem.slug}?_t=${Date.now()}`;
+        const mappedLiveList = matchedSource.items.map((it: any) => {
+          let pUrl = it?.poster_url || it?.thumb_url || '';
+          if (pUrl && !pUrl.startsWith('http') && matchedSource.imgBase) {
+            pUrl = `${matchedSource.imgBase}${pUrl.replace(/^\/+/, '')}`;
+          }
+          return {
+            slug: it.slug,
+            name: it.name,
+            year: movieMetadataText(it.year),
+            type: movieMetadataText(it.type),
+            category: movieMetadataText(it.category),
+            country: movieMetadataText(it.country),
+            poster_url: pUrl || 'https://phimimg.com/upload/vod/20230922-1/8e7ee122a3ca993f858a005ab9b8211d.jpg',
+          };
+        });
 
-      const detailRes = await fetch(detailUrl, { cache: 'no-store' });
-      if (detailRes.ok) {
-        const detailData = await detailRes.json();
-        const movie = detailData?.data?.item || detailData?.movie;
-        const episodes = detailData?.data?.item?.episodes || detailData?.episodes || [];
+        const detailUrl =
+          matchedSource.source === 'ophim'
+            ? `https://ophim1.com/v1/api/phim/${exactItem.slug}?_t=${Date.now()}`
+            : matchedSource.source === 'nguonc'
+              ? `https://phim.nguonc.com/api/film/${exactItem.slug}`
+              : `https://phimapi.com/phim/${exactItem.slug}?_t=${Date.now()}`;
 
-        let vietsubServer = episodes.find((s: any) =>
-          s.server_name?.toLowerCase().includes('sub') || s.server_name?.toLowerCase().includes('vietsub')
-        );
-        let dubServer = episodes.find((s: any) =>
-          s.server_name?.toLowerCase().includes('lồng') ||
-          s.server_name?.toLowerCase().includes('thuyết minh') ||
-          s.server_name?.toLowerCase().includes('long tieng') ||
-          s.server_name?.toLowerCase().includes('thuyet minh')
-        );
-
-        if (!vietsubServer && episodes.length > 0) vietsubServer = episodes[0];
-        if (!dubServer && episodes.length > 1) dubServer = episodes[1];
-
-        const vData = vietsubServer?.server_data || vietsubServer?.items || [];
-        const dData = dubServer?.server_data || dubServer?.items || [];
-        const latestV = vData.length > 0 ? vData[vData.length - 1] : null;
-        const latestD = dData.length > 0 ? dData[dData.length - 1] : null;
-
-        const vietsubStream = latestV?.link_m3u8 || latestV?.m3u8 || '';
-        const vietsubEmbed = latestV?.link_embed || latestV?.embed || '';
-        const dubStream = latestD?.link_m3u8 || latestD?.m3u8 || '';
-        const dubEmbed = latestD?.link_embed || latestD?.embed || '';
-
-        const isCartoonOrAnime =
-          movie?.type === 'hoathinh' ||
-          (movie?.category && Array.isArray(movie.category) && movie.category.some((c: any) => c.slug?.includes('hoat-hinh') || c.name?.toLowerCase().includes('hoạt hình'))) ||
-          Boolean(dubStream && vietsubStream);
-
-        let posterUrl = movie?.poster_url || movie?.thumb_url || exactItem.poster_url || '';
-        if (posterUrl && !posterUrl.startsWith('http') && matchedSource.imgBase) {
-          posterUrl = `${matchedSource.imgBase}${posterUrl.replace(/^\/+/, '')}`;
-        }
-
-        const primaryStream = vietsubStream || dubStream;
-        const primaryEmbed = vietsubEmbed || dubEmbed;
-
-        return {
+        const metadataFallback = {
           notFound: false,
           code: exactItem.slug,
-          title: movie?.name || exactItem.name,
-          image: posterUrl || 'https://phimimg.com/upload/vod/20230922-1/8e7ee122a3ca993f858a005ab9b8211d.jpg',
-          year: (movie?.year || exactItem.year || 2025).toString(),
-          duration: movie?.time || '115 phút',
-          rating: movie?.tmdb?.vote_average ? String(movie.tmdb.vote_average) : '9.2',
-          views: '38.500',
-          chapter: latestV?.name ? `${movie?.episode_current || 'Mới nhất'} (${latestV.name})` : (movie?.episode_current || 'Full HD 1080p'),
-          director: movie?.director && Array.isArray(movie.director) ? movie.director.join(', ') : (movie?.director || 'Đang cập nhật'),
-          cast: movie?.actor && Array.isArray(movie.actor) ? movie.actor.join(' | ') : (movie?.actor || 'Diễn viên điện ảnh'),
-          streamUrl: primaryStream,
-          hlsUrl: primaryStream,
-          embedUrl: primaryEmbed,
-          hasMultiAudio: isCartoonOrAnime && Boolean(dubStream || vietsubStream),
-          vietsubStreamUrl: vietsubStream,
-          vietsubEmbedUrl: vietsubEmbed,
-          dubStreamUrl: dubStream,
-          dubEmbedUrl: dubEmbed,
+          title: exactItem.name || movieTitle.trim(),
+          image: mappedLiveList[0]?.poster_url || '',
+          year: movieMetadataText(exactItem.year),
+          duration: '',
+          rating: '',
+          views: '',
+          chapter: '',
+          director: '',
+          cast: '',
+          original_title: movieMetadataText(exactItem.origin_name),
+          category: movieMetadataText(exactItem.category),
+          genres: movieMetadataText(exactItem.category),
+          country: movieMetadataText(exactItem.country),
+          quality: movieMetadataText(exactItem.quality),
+          language: movieMetadataText(exactItem.lang),
+          type: movieMetadataText(exactItem.type),
+          streamUrl: '',
+          hlsUrl: '',
+          embedUrl: '',
           searchResults: mappedLiveList,
           similarItems: mappedLiveList.filter((it: any) => it.slug !== exactItem.slug),
         };
+        if (!firstMetadataFallback) firstMetadataFallback = metadataFallback;
+
+        let detailRes: Response;
+        try {
+          detailRes = await fetchWithTimeout(detailUrl, 5500);
+        } catch {
+          continue;
+        }
+        if (detailRes.ok) {
+          const detailData = await detailRes.json();
+          const movie = detailData?.data?.item || detailData?.movie;
+          const episodes = detailData?.data?.item?.episodes || detailData?.episodes || movie?.episodes || [];
+
+          let vietsubServer = episodes.find((s: any) =>
+            s.server_name?.toLowerCase().includes('sub') || s.server_name?.toLowerCase().includes('vietsub')
+          );
+          let dubServer = episodes.find((s: any) =>
+            s.server_name?.toLowerCase().includes('lồng') ||
+            s.server_name?.toLowerCase().includes('thuyết minh') ||
+            s.server_name?.toLowerCase().includes('long tieng') ||
+            s.server_name?.toLowerCase().includes('thuyet minh')
+          );
+
+          if (!vietsubServer && episodes.length > 0) vietsubServer = episodes[0];
+          if (!dubServer && episodes.length > 1) dubServer = episodes[1];
+
+          const vData = vietsubServer?.server_data || vietsubServer?.items || [];
+          const dData = dubServer?.server_data || dubServer?.items || [];
+          const latestV = vData.length > 0 ? vData[vData.length - 1] : null;
+          const latestD = dData.length > 0 ? dData[dData.length - 1] : null;
+
+          const vietsubStream = latestV?.link_m3u8 || latestV?.m3u8 || '';
+          const vietsubEmbed = latestV?.link_embed || latestV?.embed || '';
+          const dubStream = latestD?.link_m3u8 || latestD?.m3u8 || '';
+          const dubEmbed = latestD?.link_embed || latestD?.embed || '';
+
+          const isCartoonOrAnime =
+            movie?.type === 'hoathinh' ||
+            (movie?.category && Array.isArray(movie.category) && movie.category.some((c: any) => c.slug?.includes('hoat-hinh') || c.name?.toLowerCase().includes('hoạt hình'))) ||
+            Boolean(dubStream && vietsubStream);
+
+          let posterUrl = movie?.poster_url || movie?.thumb_url || exactItem.poster_url || '';
+          if (posterUrl && !posterUrl.startsWith('http') && matchedSource.imgBase) {
+            posterUrl = `${matchedSource.imgBase}${posterUrl.replace(/^\/+/, '')}`;
+          }
+
+          const primaryStream = vietsubStream || dubStream;
+          const primaryEmbed = vietsubEmbed || dubEmbed;
+
+          if (!primaryStream && !primaryEmbed) {
+            firstMetadataFallback = {
+              ...metadataFallback,
+              image: posterUrl || metadataFallback.image,
+              year: movieMetadataText(movie?.year || exactItem.year || 2025),
+              duration: movieMetadataText(movie?.time || '115 phút'),
+              director: movieMetadataText(movie?.director) || 'Đang cập nhật',
+              cast: movieMetadataText(movie?.actor) || 'Diễn viên điện ảnh',
+              category: movieMetadataText(movie?.category),
+              genres: movieMetadataText(movie?.category),
+              country: movieMetadataText(movie?.country),
+              quality: movieMetadataText(movie?.quality),
+              language: movieMetadataText(movie?.lang),
+            };
+            continue;
+          }
+
+          return {
+            notFound: false,
+            code: exactItem.slug,
+            title: movie?.name || exactItem.name,
+            image: posterUrl || 'https://phimimg.com/upload/vod/20230922-1/8e7ee122a3ca993f858a005ab9b8211d.jpg',
+            year: movieMetadataText(movie?.year || exactItem.year || 2025),
+            duration: movieMetadataText(movie?.time || '115 phút'),
+            rating: movie?.tmdb?.vote_average ? String(movie.tmdb.vote_average) : '',
+            views: '',
+            chapter: latestV?.name ? `${movieMetadataText(movie?.episode_current) || 'Mới nhất'} (${latestV.name})` : movieMetadataText(movie?.episode_current),
+            director: movieMetadataText(movie?.director) || 'Đang cập nhật',
+            cast: movieMetadataText(movie?.actor) || 'Diễn viên điện ảnh',
+            original_title: movieMetadataText(movie?.origin_name || exactItem.origin_name),
+            category: movieMetadataText(movie?.category),
+            genres: movieMetadataText(movie?.category),
+            country: movieMetadataText(movie?.country),
+            quality: movieMetadataText(movie?.quality),
+            language: movieMetadataText(movie?.lang),
+            type: movieMetadataText(movie?.type || exactItem.type),
+            episode_current: movieMetadataText(movie?.episode_current),
+            streamUrl: primaryStream,
+            hlsUrl: primaryStream,
+            embedUrl: primaryEmbed,
+            hasMultiAudio: isCartoonOrAnime && Boolean(dubStream || vietsubStream),
+            vietsubStreamUrl: vietsubStream,
+            vietsubEmbedUrl: vietsubEmbed,
+            dubStreamUrl: dubStream,
+            dubEmbedUrl: dubEmbed,
+            searchResults: mappedLiveList,
+            similarItems: mappedLiveList.filter((it: any) => it.slug !== exactItem.slug),
+          };
+        }
       }
+      return firstMetadataFallback;
     } catch {
       // Lỗi mạng
     }
@@ -2500,32 +3442,16 @@ function CinemaApp() {
 
     // CHẾ ĐỘ 1: CÀO TRỰC TIẾP TỪ WEB/API THEO TÊN PHIM (KHÔNG LẤY DỮ LIỆU CÓ SẴN)
     if (activeMode === 'title') {
-      let liveMovieResult: any = null;
-      let liveFetchCompleted = false;
-      fetchMovieLive(targetMovieTitle, rawUrl).then((res) => {
-        liveMovieResult = res;
-        liveFetchCompleted = true;
-      }).catch(() => {
-        liveFetchCompleted = true;
-      });
-
       if (crawlIntervalRef.current) {
         clearInterval(crawlIntervalRef.current);
         crawlIntervalRef.current = null;
       }
 
       setIsScraping(true);
-      setScrapedResult(null);
-      setScrapedSearchResults([]);
-      setCinemaSearchResults([]);
+      setScrapingMovieTitle(targetMovieTitle);
       setScrapedThumbnailFailed(false);
       setScrapingProgressPercent(15);
-      setScrapedMovieList([]);
-
-      const totalSeconds = 3;
-      let remaining = totalSeconds;
-      setCrawlRemainingSec(totalSeconds);
-
+      setCrawlRemainingSec(0);
       setScrapingLogs([
         {
           time: '00:01',
@@ -2538,76 +3464,186 @@ function CinemaApp() {
       let elapsed = 0;
       crawlIntervalRef.current = setInterval(() => {
         elapsed += 1;
-        remaining -= 1;
-        setCrawlRemainingSec(Math.max(0, remaining));
-
-        const percent = Math.min(95, Math.floor((elapsed / totalSeconds) * 100));
-        setScrapingProgressPercent(percent);
-
-        const mm = Math.floor(elapsed / 60).toString().padStart(2, '0');
-        const ss = (elapsed % 60).toString().padStart(2, '0');
-        const timeStr = `${mm}:${ss}`;
-
+        setCrawlRemainingSec(elapsed);
+        setScrapingProgressPercent(Math.min(90, 15 + elapsed * 10));
         if (elapsed === 1) {
-          setScrapingStepText(`Đang truy vấn trực tiếp API của ${domainLabel}...`);
+          setScrapingStepText(`Đang truy vấn PhimAPI, OPhim và NguonC cho "${targetMovieTitle}"...`);
           setScrapingLogs((prev) => [
             ...prev,
-            { time: timeStr, text: `[LIVE API] Gửi yêu cầu cào mới nhất (no-cache) cho "${targetMovieTitle}"...`, type: 'info' },
-          ]);
-        } else if (elapsed === 2) {
-          setScrapingStepText(`Đang bóc tách link .m3u8 & link nhúng mới nhất...`);
-          setScrapingLogs((prev) => [
-            ...prev,
-            { time: timeStr, text: `[EXTRACTING HLS] Đang lấy luồng stream & tập mới nhất từ máy chủ...`, type: 'warn' },
+            { time: '00:01', text: `[LIVE API] Đang tìm metadata và nguồn phát khớp tên phim...`, type: 'info' },
           ]);
         }
+      }, 1000);
 
-        // Chờ tới khi cả tiến trình hiển thị lẫn request live hoàn tất (tối đa 12s)
-        if (remaining <= 0 && (liveFetchCompleted || elapsed >= 12)) {
+      void (async () => {
+        try {
+          const [liveMovieResult] = await Promise.all([
+            fetchMovieLive(targetMovieTitle, rawUrl),
+            new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+          ]);
+          const rawResults = liveMovieResult?.searchResults || [];
+          const foundResults = rawResults.map((item: any) => (
+            liveMovieResult?.code && item.slug === liveMovieResult.code
+              ? { ...item, ...liveMovieResult, slug: item.slug, name: liveMovieResult.title || item.name }
+              : item
+          ));
+          if (foundResults.length > 0) {
+            setCinemaSearchResults(foundResults);
+            setScrapedSearchResults(liveMovieResult?.similarItems || []);
+          }
+
+          const finalMovie = liveMovieResult && !liveMovieResult.notFound
+            ? liveMovieResult
+            : null;
+          const hasPlayableSource = Boolean(finalMovie?.streamUrl || finalMovie?.embedUrl);
+
+          if (finalMovie && foundResults.length > 0) {
+            const metadataMovies = foundResults.map((item: any) => ({
+              ...item,
+              code: item.slug,
+              title: item.name,
+              image: item.poster_url || '',
+              original_title: item.original_title || item.origin_name || '',
+              description: item.description || '',
+              year: String(item.year || ''),
+              duration: item.duration || item.time || '',
+              rating: item.rating || (item.tmdb?.vote_average ? String(item.tmdb.vote_average) : ''),
+              chapter: item.chapter || item.episode_current || '',
+              category: item.category || item.genres || '',
+              country: item.country || '',
+              streamUrl: '',
+              hlsUrl: '',
+              embedUrl: '',
+            }));
+            const knownMovieCodes = new Set(
+              serverCatalogMovies.map((movie: any) =>
+                normalizeMovieIdentity(movie.code || movie.slug).replace(/\s+/g, '-')
+              )
+            );
+            const knownMovieTitles = new Set(
+              serverCatalogMovies.map((movie: any) => normalizeMovieIdentity(movie.title || movie.name))
+            );
+            const moviesByCode = new Map<string, Record<string, any>>();
+            metadataMovies.forEach((movie: any) => {
+              const code = normalizeMovieIdentity(movie.code || movie.slug).replace(/\s+/g, '-');
+              const title = normalizeMovieIdentity(movie.title || movie.name);
+              if (code && !knownMovieCodes.has(code) && (!title || !knownMovieTitles.has(title))) {
+                moviesByCode.set(code, movie);
+              }
+            });
+            const moviesToSync = Array.from(moviesByCode.values());
+            if (moviesToSync.length > 0) {
+              await syncMovieMetadataToBackend(moviesToSync);
+            }
+            let sharedCatalog: Array<Record<string, any>>;
+            try {
+              sharedCatalog = await fetchBackendMovieCatalog();
+              const knownCodes = new Set(
+                sharedCatalog.map((movie: any) => normalizeMovieIdentity(movie.code || movie.slug))
+              );
+              for (const movie of metadataMovies) {
+                const code = normalizeMovieIdentity(movie.code || movie.slug);
+                if (code && !knownCodes.has(code)) {
+                  sharedCatalog.push(movie);
+                  knownCodes.add(code);
+                }
+              }
+            } catch (error) {
+              console.warn('[CineFree Catalog Refresh]', error);
+              const incomingByCode = new Map(
+                metadataMovies.map((movie: any) => [String(movie.code || movie.slug), movie])
+              );
+              sharedCatalog = [
+                ...metadataMovies,
+                ...serverCatalogMovies.filter((movie: any) => !incomingByCode.has(String(movie.code || movie.slug))),
+              ];
+            }
+            setServerCatalogMovies(sharedCatalog);
+            setIsServerCatalogReady(true);
+            void AsyncStorage.setItem(SERVER_MOVIE_CATALOG_CACHE_KEY, JSON.stringify(sharedCatalog))
+              .catch((error) => console.warn('[CineFree Catalog Cache]', error));
+            setScrapedMovieList((previous) => {
+              const byCode = new Map(previous.map((movie: any) => [movie.code, movie]));
+              metadataMovies.forEach((movie: any) => byCode.set(movie.code, { ...byCode.get(movie.code), ...movie }));
+              return Array.from(byCode.values());
+            });
+          }
+
+          setIsScraping(false);
+          setScrapingMovieTitle('');
+          setScrapingProgressPercent(100);
+          setCrawlRemainingSec(0);
+          setScrapingStepText('Đã hoàn tất tìm kiếm.');
           if (crawlIntervalRef.current) {
             clearInterval(crawlIntervalRef.current);
             crawlIntervalRef.current = null;
           }
 
-          setCinemaSearchResults(liveMovieResult?.searchResults || []);
-          setScrapedSearchResults(liveMovieResult?.similarItems || []);
-
-          const finalMovie = (liveMovieResult && !liveMovieResult.notFound && (liveMovieResult.streamUrl || liveMovieResult.embedUrl))
-            ? liveMovieResult
-            : null;
-
-          if (!finalMovie) {
-            setIsScraping(false);
-            setScrapingProgressPercent(0);
-            setCrawlRemainingSec(0);
-            const isWebNonApi =
-              Platform.OS === 'web' &&
-              !domainLabel.includes('phimapi') &&
-              !domainLabel.includes('ophim') &&
-              !domainLabel.includes('nguonc');
+          if (finalMovie && hasPlayableSource) {
+            finishScrapingProcess(rawUrl, [finalMovie], finalMovie, false);
+            return;
+          }
+          if (finalMovie && foundResults.length > 0) {
             setScrapingLogs((prev) => [
               ...prev,
-              {
-                time: timeStr,
-                text: isWebNonApi
-                  ? `[KHÔNG TÌM THẤY] "${targetMovieTitle}" chưa có trên PhimAPI/OPhim/NguonC (trên Web trình duyệt chặn CORS khi đọc trực tiếp ${domainLabel}; thử trên iOS/Android hoặc phim đã phát hành online).`
-                  : `[KHÔNG TÌM THẤY] Không có luồng phát nào khớp với "${targetMovieTitle}" trên PhimAPI / OPhim / NguonC!`,
-                type: 'warn',
-              },
+              { time: 'XONG', text: `[DONE] Đã tìm thấy ${foundResults.length} kết quả metadata. Nguồn hiện chưa trả link phát; kết quả vẫn được giữ bên dưới.`, type: 'success' },
             ]);
             triggerToast(
-              `Chưa có nguồn phát cho "${targetMovieTitle}" trên các API hiện tại.`,
-              'Không Tìm Thấy Phim',
-              'warning',
-              'alert-circle-outline'
+              `Đã cào xong và tìm thấy ${foundResults.length} kết quả cho "${targetMovieTitle}". Chưa có link phát từ nguồn hiện tại.`,
+              'Cào Xong · Đã Giữ Kết Quả',
+              'success',
+              'checkmark-circle'
             );
-            playAppleNotificationSound('warning');
+            playAppleNotificationSound('success');
             return;
           }
 
-          finishScrapingProcess(rawUrl, [finalMovie], finalMovie);
+          const isWebNonApi =
+            Platform.OS === 'web' &&
+            !domainLabel.includes('phimapi') &&
+            !domainLabel.includes('ophim') &&
+            !domainLabel.includes('nguonc');
+          setScrapingLogs((prev) => [
+            ...prev,
+            {
+              time: 'XONG',
+              text: isWebNonApi
+                ? `[KHÔNG TÌM THẤY] Trình duyệt chặn đọc trực tiếp ${domainLabel}; không có kết quả từ các API công khai.`
+                : `[KHÔNG TÌM THẤY] Không tìm thấy "${targetMovieTitle}" trên các API hiện tại.`,
+              type: 'warn',
+            },
+          ]);
+          triggerToast(
+            `Đã cào xong nhưng chưa tìm thấy "${targetMovieTitle}". Các kết quả cũ vẫn được giữ nguyên.`,
+            'Cào Xong · Chưa Có Kết Quả',
+            'warning',
+            'alert-circle-outline'
+          );
+          playAppleNotificationSound('warning');
+        } catch (error) {
+          console.warn('[CineFree Scraper]', error);
+          setIsScraping(false);
+          setScrapingMovieTitle('');
+          setScrapingProgressPercent(0);
+          setCrawlRemainingSec(0);
+          if (crawlIntervalRef.current) {
+            clearInterval(crawlIntervalRef.current);
+            crawlIntervalRef.current = null;
+          }
+          setScrapingLogs((prev) => [
+            ...prev,
+            { time: 'LỖI', text: '[ERROR] Không hoàn tất được yêu cầu cào. Các kết quả cũ vẫn được giữ nguyên.', type: 'error' },
+          ]);
+          const errorMessage = error instanceof Error ? error.message : 'Lỗi không xác định.';
+          triggerToast(
+            `Đã tìm thấy lỗi trong quá trình cào/đồng bộ: ${errorMessage} Kết quả cũ vẫn được giữ nguyên.`,
+            'Cào Hoặc Đồng Bộ Thất Bại',
+            'error',
+            'alert-circle-outline'
+          );
+          playAppleNotificationSound('warning');
         }
-      }, 1000);
+      })();
 
       return;
     }
@@ -2702,7 +3738,7 @@ function CinemaApp() {
           { time: timeStr, text: `[EXTRACTING HLS] Trích xuất mã hóa AES-128 & luồng stream .m3u8 CDN cho [${unScrapedCandidates[0]?.title}]...`, type: 'warn' },
         ]);
       } else if (percent >= 75) {
-        setScrapingStepText('Bóc tách hoàn tất! Đang đồng bộ vào kho API LockX...');
+        setScrapingStepText('Bóc tách hoàn tất! Đang đồng bộ vào kho API CineFree...');
         setScrapingLogs((prev) => prev.some(l => l.text.includes('SYNCING VAULT')) ? prev : [
           ...prev,
           { time: timeStr, text: `[SYNCING VAULT] Hoàn tất nạp API phim mới vào kho dữ liệu thành công!`, type: 'success' },
@@ -2720,33 +3756,110 @@ function CinemaApp() {
     if (!resultToWatch) return;
     let stream = resultToWatch.streamUrl || resultToWatch.hlsUrl || resultToWatch.m3u8 || '';
     let embed = resultToWatch.embedUrl || resultToWatch.embed || '';
+    let resolvedMovie = resultToWatch;
+    const normalizeEpisodes = (input: any): Array<{ label: string; m3u8: string; embed: string; serverName: string }> => {
+      if (!Array.isArray(input)) return [];
+      const entries = input.flatMap((entry: any) => {
+        const serverEpisodes = entry?.server_data || entry?.items;
+        if (!serverEpisodes) return [entry];
+        const list = Array.isArray(serverEpisodes) ? serverEpisodes : Object.values(serverEpisodes);
+        return list.map((episode: any) => ({ ...episode, _serverName: entry.server_name || entry.name }));
+      });
+      return entries.flatMap((episode: any, index: number) => {
+        const genericUrl = String(episode?.url || episode?.link || '');
+        const m3u8 = String(episode?.m3u8 || episode?.link_m3u8 || episode?.url_m3u8
+          || (/\.m3u8(?:[?#]|$)/i.test(genericUrl) ? genericUrl : ''));
+        const episodeEmbed = String(episode?.embed || episode?.link_embed || episode?.url_embed
+          || (genericUrl && !m3u8 ? genericUrl : ''));
+        if (!m3u8 && !episodeEmbed) return [];
+        return [{
+          label: String(episode?.label || episode?.name || episode?.episode || episode?.title || `Tập ${index + 1}`),
+          m3u8,
+          embed: episodeEmbed,
+          serverName: String(episode?._serverName || episode?.serverName || 'Server'),
+        }];
+      });
+    };
+    let playbackEpisodes = normalizeEpisodes(resultToWatch.episodes);
+    if (!stream && !embed && playbackEpisodes.length > 0) {
+      stream = playbackEpisodes[0].m3u8;
+      embed = playbackEpisodes[0].embed;
+    }
 
     const targetSlug = resultToWatch.slug || resultToWatch.code;
-    if (!stream && !embed && (targetSlug || resultToWatch.title || resultToWatch.name)) {
-      const detail = await fetchCinemaMovieDetail(targetSlug || '', resultToWatch.title || resultToWatch.name);
+    const sourceTitle = resultToWatch.name
+      || resultToWatch.origin_name
+      || String(resultToWatch.title || '').replace(/\s*[-–—]\s*(?:tập|episode)\s*[\w\d]+.*$/i, '').trim();
+    if (!stream && !embed && (targetSlug || sourceTitle)) {
+      const detail = await fetchCinemaMovieDetail(targetSlug || '', sourceTitle, resultToWatch.source);
       if (detail && detail.episodes && detail.episodes.length > 0) {
         stream = detail.episodes[0].m3u8 || '';
         embed = detail.episodes[0].embed || '';
+        playbackEpisodes = normalizeEpisodes(detail.episodes);
+        resolvedMovie = {
+          ...resultToWatch,
+          ...detail.movie,
+          episodes: detail.episodes,
+          streamUrl: stream,
+          embedUrl: embed,
+        };
       }
     }
 
-    if (!embed && stream) {
-      embed = `https://player.phimapi.com/player/?url=${encodeURIComponent(stream)}`;
-    }
+    embed = resolveEmbedPlayerUrl(embed, stream);
 
     if (!stream && !embed) {
-      triggerToast('Phim này chưa có luồng phát trực tiếp hợp lệ. Vui lòng thử cào lại hoặc chọn phim khác!', 'Chưa Có Luồng Phát', 'warning', 'alert-circle-outline');
+      const brokenSlug = String(resultToWatch.slug || resultToWatch.code || '').trim().toLowerCase();
+      if (brokenSlug) {
+        setServerCatalogMovies((prev) => {
+          const next = prev.filter((item) => String(item.slug || item.code || '').trim().toLowerCase() !== brokenSlug);
+          void AsyncStorage.setItem(SERVER_MOVIE_CATALOG_CACHE_KEY, JSON.stringify(next)).catch(() => {});
+          return next;
+        });
+        void fetch(`${CINEFREE_API_BASE_URL}/movies/${encodeURIComponent(brokenSlug)}`, {
+          method: 'DELETE',
+          headers: { Accept: 'application/json' },
+        }).catch(() => {});
+      }
+      triggerToast(
+        'Phim này hiện không có nguồn phát khả dụng trên API và đã được gỡ khỏi danh sách.',
+        'Đã Gỡ Phim Lỗi',
+        'warning',
+        'alert-circle-outline'
+      );
       return;
     }
 
+    const activeEpisodeIndex = playbackEpisodes.findIndex((episode) =>
+      (stream && episode.m3u8 === stream) || (embed && episode.embed === embed)
+    );
+    const requestId = ++playerDetailRequestIdRef.current;
+    setPreviewEpisodes(playbackEpisodes);
+    setPreviewSelectedEpisode(activeEpisodeIndex >= 0 ? activeEpisodeIndex : 0);
+    setPlayerTab('episodes');
     setPreviewVideoUrl(stream);
     setPreviewEmbedUrl(embed);
     setEditPlayerStreamInput(stream);
     setEditPlayerEmbedInput(embed);
     setIsEditingPlayerUrl(false);
     setPreviewVideoTitle(resultToWatch.title || resultToWatch.name || 'Rạp Phim VIP');
-    setPreviewPlayerMode(stream ? 'stream' : 'embed');
-    setPreviewMovieItem(resultToWatch);
+    setPreviewPlaybackError('');
+    setPreviewPlayerMode((Platform.OS === 'web' && embed) ? 'embed' : (stream ? 'stream' : 'embed'));
+    setPreviewPlaybackRevision((r) => r + 1);
+    setPreviewMovieItem({
+      ...resolvedMovie,
+      title: movieMetadataText(resolvedMovie.title || resolvedMovie.name),
+      year: movieMetadataText(resolvedMovie.year),
+      duration: movieMetadataText(resolvedMovie.duration || resolvedMovie.time),
+      rating: movieMetadataText(resolvedMovie.rating),
+      synopsis: movieMetadataText(resolvedMovie.synopsis || resolvedMovie.description || resolvedMovie.content),
+      cast: movieMetadataText(resolvedMovie.cast || resolvedMovie.actor),
+      director: movieMetadataText(resolvedMovie.director),
+      country: movieMetadataText(resolvedMovie.country),
+      genres: movieMetadataText(resolvedMovie.genres || resolvedMovie.category),
+      quality: movieMetadataText(resolvedMovie.quality),
+      language: movieMetadataText(resolvedMovie.language || resolvedMovie.lang),
+    });
     setShowVideoPreviewModal(true);
 
     // Tự động lưu vào Lịch Sử Xem
@@ -2771,18 +3884,27 @@ function CinemaApp() {
 
     // Tự động kéo chi tiết phim đầy đủ từ API nếu có slug/code
     const movieSlug = resultToWatch.slug || resultToWatch.code;
-    if (movieSlug) {
-      fetchCinemaMovieDetail(movieSlug).then((detail) => {
-        if (detail && detail.movie) {
+    if (movieSlug && playbackEpisodes.length < 2) {
+      fetchCinemaMovieDetail(movieSlug, sourceTitle, resultToWatch.source).then((detail) => {
+        if (detail && detail.movie && requestId === playerDetailRequestIdRef.current) {
           const m = detail.movie;
+          const fetchedEpisodes = normalizeEpisodes(detail.episodes);
+          setPreviewEpisodes(fetchedEpisodes);
+          const activeIndex = fetchedEpisodes.findIndex((episode) =>
+            (stream && episode.m3u8 === stream) || (embed && episode.embed === embed)
+          );
+          if (activeIndex >= 0) setPreviewSelectedEpisode(activeIndex);
           setPreviewMovieItem((prev: any) => ({
             ...prev,
             ...m,
-            synopsis: (m.content || '').replace(/<[^>]*>?/gm, '').trim() || prev?.synopsis,
-            director: Array.isArray(m.director) ? m.director.join(', ') : (m.director || prev?.director),
-            cast: Array.isArray(m.actor) ? m.actor.join(', ') : (m.actor || prev?.cast),
-            categories: Array.isArray(m.category) ? m.category.map((c: any) => c.name).join(', ') : prev?.categories,
-            country: Array.isArray(m.country) ? m.country.map((c: any) => c.name).join(', ') : prev?.country,
+            synopsis: movieMetadataText(m.content || m.description || prev?.synopsis).replace(/<[^>]*>?/gm, '').trim(),
+            director: movieMetadataText(m.director || prev?.director),
+            cast: movieMetadataText(m.actor || m.cast || prev?.cast),
+            categories: movieMetadataText(m.category || prev?.categories),
+            genres: movieMetadataText(m.category || m.genres || prev?.genres),
+            country: movieMetadataText(m.country || prev?.country),
+            quality: movieMetadataText(m.quality || prev?.quality),
+            language: movieMetadataText(m.lang || m.language || prev?.language),
             episodes: detail.episodes?.length ? detail.episodes : prev?.episodes,
           }));
         }
@@ -2790,12 +3912,208 @@ function CinemaApp() {
     }
   };
 
+  const handleSelectPreviewEpisode = (episode: { label: string; m3u8: string; embed: string; serverName: string }, index: number) => {
+    setPreviewSelectedEpisode(index);
+    setPreviewVideoUrl(episode.m3u8);
+    setPreviewEmbedUrl(resolveEmbedPlayerUrl(episode.embed, episode.m3u8));
+    setEditPlayerStreamInput(episode.m3u8);
+    setEditPlayerEmbedInput(episode.embed);
+    setPreviewPlayerMode((Platform.OS === 'web' && episode.embed) ? 'embed' : (episode.m3u8 ? 'stream' : 'embed'));
+    setPreviewPlaybackRevision((r) => r + 1);
+    setPreviewPlaybackError('');
+    const movieTitle = String(previewMovieItem?.name || previewMovieItem?.title || previewVideoTitle)
+      .replace(/\s*[-–—]\s*(?:tập|episode|ep)\s*[\w\d]+.*$/i, '')
+      .trim();
+    setPreviewVideoTitle(`${movieTitle} - ${episode.label}`);
+    triggerToast(`Đang phát: ${episode.label}`, 'Chuyển Tập', 'success');
+  };
+
+  const handleRefreshPlaybackSource = async () => {
+    if (isRefreshingPlaybackSource) return;
+    const movie = previewMovieItem;
+    const slug = String(movie?.slug || movie?.code || '').trim();
+    if (!slug) {
+      setPreviewPlaybackRevision((revision) => revision + 1);
+      triggerToast('Đã tải lại player với nguồn hiện tại.', 'Làm Mới Player', 'info');
+      return;
+    }
+
+    setIsRefreshingPlaybackSource(true);
+    try {
+      const detail = await fetchCinemaMovieDetail(
+        slug,
+        movie?.title || movie?.name || previewVideoTitle,
+        movie?.source
+      );
+      const episodes = detail?.episodes || [];
+      if (episodes.length === 0) {
+        triggerToast('API nguồn chưa trả về tập có link embed hoặc HLS. Hãy thử chọn server khác.', 'Chưa Có Nguồn Phát', 'warning');
+        return;
+      }
+
+      const currentEpisode = previewEpisodes[previewSelectedEpisode];
+      const currentIndex = currentEpisode
+        ? episodes.findIndex((episode) =>
+          episode.label.toLowerCase() === currentEpisode.label.toLowerCase()
+          && episode.serverName.toLowerCase() === currentEpisode.serverName.toLowerCase()
+        )
+        : -1;
+      const selectedCurrentIndex = currentIndex >= 0 ? currentIndex : Math.min(previewSelectedEpisode, episodes.length - 1);
+      const currentSource = currentEpisode
+        ? `${currentEpisode.m3u8}\n${resolveEmbedPlayerUrl(currentEpisode.embed, currentEpisode.m3u8)}`
+        : '';
+      const alternateHlsIndex = episodes.findIndex((episode, index) => {
+        if (index === selectedCurrentIndex || !episode.m3u8) return false;
+        const source = `${episode.m3u8}\n${resolveEmbedPlayerUrl(episode.embed, episode.m3u8)}`;
+        return source !== currentSource;
+      });
+      const selectedIndex = alternateHlsIndex >= 0
+        ? alternateHlsIndex
+        : (currentIndex >= 0 ? currentIndex : selectedCurrentIndex);
+      const episode = episodes[selectedIndex];
+      const embed = resolveEmbedPlayerUrl(episode.embed, episode.m3u8);
+      if (!episode.m3u8 && !embed) {
+        triggerToast('Nguồn API trả về tập nhưng không có link phát hợp lệ.', 'Lỗi Nguồn Phát', 'warning');
+        return;
+      }
+
+      playerDetailRequestIdRef.current += 1;
+      setPreviewEpisodes(episodes);
+      setPreviewSelectedEpisode(selectedIndex);
+      setPreviewVideoUrl(episode.m3u8);
+      setPreviewEmbedUrl(embed);
+      setEditPlayerStreamInput(episode.m3u8);
+      setEditPlayerEmbedInput(embed);
+      setPreviewPlayerMode(embed ? 'embed' : 'stream');
+      setPreviewPlaybackError('');
+      setPreviewPlaybackRevision((revision) => revision + 1);
+      triggerToast(
+        alternateHlsIndex >= 0
+          ? `Nguồn hiện tại lỗi; đang thử HLS từ ${episode.serverName}.`
+          : `Đang tải lại nguồn ${episode.serverName}.`,
+        'Làm Mới Nguồn',
+        'success'
+      );
+    } catch (error) {
+      reportDebugError('Làm mới nguồn phát', error, `Phim: ${movie?.title || movie?.name || slug}`);
+      triggerToast('Không tải lại được nguồn phim. Vui lòng thử lại.', 'Lỗi Nguồn Phát', 'error');
+    } finally {
+      setIsRefreshingPlaybackSource(false);
+    }
+  };
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !showVideoPreviewModal || previewPlayerMode !== 'stream') return;
+    if (!previewVideoUrl) return;
+
+    const video = document.getElementById('cinefree-cinema-video') as HTMLVideoElement | null;
+    if (!video) return;
+
+    let cancelled = false;
+    let hls: any = null;
+    setPreviewPlaybackError('');
+
+    const tryAutoPlay = () => {
+      video.play().catch(() => {
+        video.muted = true;
+        video.play().catch(() => {});
+      });
+    };
+
+    const loadSource = () => {
+      if (cancelled) return;
+      const HlsCtor = (window as any).Hls;
+      if (/\.m3u8(?:[?#]|$)/i.test(previewVideoUrl) && HlsCtor?.isSupported()) {
+        hls = new HlsCtor({ enableWorker: true });
+        previewHlsInstanceRef.current = hls;
+        hls.loadSource(previewVideoUrl);
+        hls.attachMedia(video);
+        hls.on(HlsCtor.Events.MANIFEST_PARSED, () => {
+          tryAutoPlay();
+        });
+        hls.on(HlsCtor.Events.ERROR, (_event: unknown, data: any) => {
+          if (!data?.fatal) return;
+          console.warn('[CineFree HLS Playback]', data.type, data.details);
+          if (previewEmbedUrl) {
+            setPreviewPlaybackError('');
+            setPreviewPlayerMode('embed');
+            return;
+          }
+          setPreviewPlaybackError(data.type === HlsCtor.ErrorTypes.MEDIA_ERROR
+            ? 'Định dạng video không được trình duyệt hỗ trợ.'
+            : 'Không tải được manifest hoặc phân đoạn video từ máy chủ nguồn.');
+        });
+        return;
+      }
+
+      if (/\.m3u8(?:[?#]|$)/i.test(previewVideoUrl) && video.canPlayType('application/vnd.apple.mpegurl')) {
+        video.src = previewVideoUrl;
+        tryAutoPlay();
+        return;
+      }
+
+      if (/\.m3u8(?:[?#]|$)/i.test(previewVideoUrl)) {
+        if (previewEmbedUrl) {
+          setPreviewPlayerMode('embed');
+          return;
+        }
+        setPreviewPlaybackError('Trình duyệt này không hỗ trợ phát HLS trực tiếp.');
+        return;
+      }
+
+      video.src = previewVideoUrl;
+      tryAutoPlay();
+    };
+
+    if (/\.m3u8(?:[?#]|$)/i.test(previewVideoUrl) && !(window as any).Hls?.isSupported()
+      && !video.canPlayType('application/vnd.apple.mpegurl')) {
+      const existingScript = document.querySelector('script[data-cinefree-hls]');
+      const script = existingScript as HTMLScriptElement | null || document.createElement('script');
+      if (!existingScript) {
+        script.src = 'https://cdn.jsdelivr.net/npm/hls.js@latest';
+        script.async = true;
+        script.dataset.cinefreeHls = 'true';
+        document.head.appendChild(script);
+      }
+      script.addEventListener('load', loadSource, { once: true });
+      script.addEventListener('error', () => {
+        if (!cancelled) setPreviewPlaybackError('Không tải được thư viện phát HLS.');
+      }, { once: true });
+    } else {
+      loadSource();
+    }
+
+    const onVideoError = () => {
+      if (!cancelled) {
+        if (previewEmbedUrl) {
+          setPreviewPlaybackError('');
+          setPreviewPlayerMode('embed');
+          return;
+        }
+        setPreviewPlaybackError(video.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
+          ? 'Định dạng nguồn phát không được trình duyệt hỗ trợ.'
+          : 'Không thể tải video từ URL nguồn.');
+      }
+    };
+    video.addEventListener('error', onVideoError);
+
+    return () => {
+      cancelled = true;
+      video.removeEventListener('error', onVideoError);
+      try { hls?.destroy(); } catch {}
+      if (previewHlsInstanceRef.current === hls) previewHlsInstanceRef.current = null;
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    };
+  }, [showVideoPreviewModal, previewPlayerMode, previewVideoUrl]);
+
   // ═══════════════════════════════════════════════════════════════
   // CINEMA HUB — Helper Functions & Controls
   // ═══════════════════════════════════════════════════════════════
   const toggleCinemaFullscreen = () => {
     if (Platform.OS === 'web' && typeof document !== 'undefined') {
-      const container = document.getElementById('lockx-video-player-container') || document.querySelector('iframe');
+      const container = document.getElementById('cinefree-video-player-container') || document.querySelector('iframe');
       if (!document.fullscreenElement) {
         if (container?.requestFullscreen) {
           container.requestFullscreen().catch(() => {});
@@ -2929,10 +4247,8 @@ function CinemaApp() {
 
   // Gửi bình luận mới hoặc gửi trả lời bình luận
   const handleSendMovieComment = () => {
-    if (!isUserLoggedIn) {
-      triggerToast('Vui lòng đăng nhập tài khoản để bình luận!', 'Yêu Cầu Đăng Nhập', 'warning');
+    if (!requireUserLogin('bình luận phim')) {
       setShowVideoPreviewModal(false);
-      setActiveMainTab('profile');
       return;
     }
     if (!commentInputText.trim()) return;
@@ -3081,6 +4397,7 @@ function CinemaApp() {
   }, []);
 
   const handleAddMovieToWatchRoom = async (mv: any) => {
+    if (!requireUserLogin('Watch Party')) return;
     if (!mv) return;
     let readyMovie = { ...mv, image: getCinemaMovieImage(mv) };
     if (!readyMovie.streamUrl && !readyMovie.embedUrl) {
@@ -3105,6 +4422,7 @@ function CinemaApp() {
   };
 
   const handleSwitchWatchRoomMovie = (mv: any) => {
+    if (!requireUserLogin('Watch Party')) return;
     if (!mv) return;
     setWatchRoomSelectedMovie(mv);
     if (watchRoomHostReady && watchRoomGuestReady) {
@@ -3116,6 +4434,7 @@ function CinemaApp() {
   };
 
   const handleSendWatchReaction = (emoji: string) => {
+    if (!requireUserLogin('Watch Party')) return;
     if (!watchRoomCode) return;
     const rId = `rx-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
     const sender = userProfileName || (watchRoomRole === 'host' ? 'Chủ Phòng' : 'User 2');
@@ -3221,6 +4540,7 @@ function CinemaApp() {
   }, []);
 
   const handleCreateWatchPartyRoom = async () => {
+    if (!requireUserLogin('Watch Party')) return;
     const baseMovie = watchRoomSelectedMovie || allCatalogMovies[0];
     if (!baseMovie) return;
     setWatchRoomIsJoining(true);
@@ -3301,6 +4621,7 @@ function CinemaApp() {
   };
 
   const handleJoinWatchPartyRoom = async (overrideCode?: string, overridePassword?: string) => {
+    if (!requireUserLogin('Watch Party')) return;
     const cleanCode = (overrideCode ?? watchRoomJoinInput).replace(/\D/g, '').trim();
     if (cleanCode.length !== 6) {
       triggerToast('Vui lòng nhập đủ 6 chữ số mã phòng!', 'Mã Phòng Không Hợp Lệ', 'warning');
@@ -3382,6 +4703,7 @@ function CinemaApp() {
   };
 
   const handleToggleWatchReady = () => {
+    if (!requireUserLogin('Watch Party')) return;
     if (watchRoomRole === 'host') {
       const nextHostReady = !watchRoomHostReady;
       setWatchRoomHostReady(nextHostReady);
@@ -3404,6 +4726,7 @@ function CinemaApp() {
   };
 
   const handleSendWatchPartyChat = () => {
+    if (!requireUserLogin('Watch Party')) return;
     if (!watchRoomChatInput.trim() || !watchRoomCode) return;
     const msgId = `wp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const sender = userProfileName || (watchRoomRole === 'host' ? 'Chủ Phòng' : 'User 2');
@@ -3474,7 +4797,11 @@ function CinemaApp() {
   useEffect(() => {
     if (!watchRoomIsPlaying || !watchRoomSelectedMovie) return;
     if (!watchRoomSelectedMovie.streamUrl && !watchRoomSelectedMovie.embedUrl) {
-      fetchCinemaMovieDetail(watchRoomSelectedMovie.slug || watchRoomSelectedMovie.code || '', watchRoomSelectedMovie.title).then((detail) => {
+      fetchCinemaMovieDetail(
+        watchRoomSelectedMovie.slug || watchRoomSelectedMovie.code || '',
+        watchRoomSelectedMovie.title,
+        watchRoomSelectedMovie.source
+      ).then((detail) => {
         if (detail?.episodes?.[0]) {
           setWatchRoomSelectedMovie((prev: any) => prev ? ({
             ...prev,
@@ -3512,81 +4839,147 @@ function CinemaApp() {
     setWatchRoomGuestReady(false);
   };
 
-  const fetchCinemaMovieDetail = async (slug: string, fallbackTitle?: string) => {
+  const fetchCinemaMovieDetail = async (slug: string, fallbackTitle?: string, sourceHint?: string) => {
     setCinemaIsLoadingDetail(true);
     try {
-      const parseDetailPayload = (data: any) => {
-        if (!data || data.status === false || !data.movie) return null;
-        const movie = data.movie;
-        const episodes = data.episodes || [];
+      const cleanSlug = (slug || '').replace(/^https?:\/\/[^\/]+\//, '').replace(/\.html$/, '').replace(/^\/+/, '');
+      const requestedTitle = normalizeMovieTitleForLookup(fallbackTitle);
+      const providers: Array<{ name: 'phimapi' | 'ophim' | 'nguonc'; detail: (value: string) => string; search: (value: string) => string }> = [
+        {
+          name: 'phimapi',
+          detail: (value) => `https://phimapi.com/phim/${encodeURIComponent(value)}`,
+          search: (value) => `https://phimapi.com/v1/api/tim-kiem?keyword=${encodeURIComponent(value)}&limit=10`,
+        },
+        {
+          name: 'ophim',
+          detail: (value) => `https://ophim1.com/v1/api/phim/${encodeURIComponent(value)}`,
+          search: (value) => `https://ophim1.com/v1/api/tim-kiem?keyword=${encodeURIComponent(value)}`,
+        },
+        {
+          name: 'nguonc',
+          detail: (value) => `https://phim.nguonc.com/api/film/${encodeURIComponent(value)}`,
+          search: (value) => `https://phim.nguonc.com/api/films/search?keyword=${encodeURIComponent(value)}`,
+        },
+      ];
+      const sourceName = String(sourceHint || '').toLowerCase();
+      const preferredProvider = providers.find((provider) => sourceName.includes(provider.name));
+      const orderedProviders = preferredProvider
+        ? [preferredProvider, ...providers.filter((provider) => provider !== preferredProvider)]
+        : providers;
+      const fetchJson = async (url: string) => {
+        const response = await fetch(url, { cache: 'no-store' });
+        return response.ok ? response.json() : null;
+      };
+      const parseDetailPayload = (data: any, requestedSlug = '') => {
+        if (!data || data.status === false) return null;
+        const movie = data.movie || data.data?.item || data.data?.movie;
+        if (!movie) return null;
+        const returnedSlug = String(movie.slug || '').toLowerCase();
+        const slugMatches = Boolean(requestedSlug && returnedSlug === requestedSlug.toLowerCase());
+        const titleMatches = [movie.name, movie.origin_name, movie.original_name].some((title: unknown) =>
+          normalizeMovieTitleForLookup(title) === requestedTitle
+        );
+        if (requestedTitle && !titleMatches && !slugMatches) return null;
+        const episodes = data.episodes || data.data?.episodes || movie.episodes || [];
         const eps: Array<{ label: string; m3u8: string; embed: string; serverName: string }> = [];
-        episodes.forEach((server: any) => {
-          (server.server_data || []).forEach((ep: any, i: number) => {
-            if (ep.link_m3u8 || ep.link_embed) {
+        episodes.forEach((server: any, serverIndex: number) => {
+          const serverEpisodes = server?.server_data || server?.items || [];
+          const serverEntries = Array.isArray(serverEpisodes) ? serverEpisodes : Object.values(serverEpisodes);
+          serverEntries.forEach((ep: any, i: number) => {
+            const genericUrl = String(ep?.url || ep?.link || '');
+            const m3u8 = String(ep?.link_m3u8 || ep?.m3u8 || ep?.url_m3u8
+              || (/\.m3u8(?:[?#]|$)/i.test(genericUrl) ? genericUrl : ''));
+            const embed = String(ep?.link_embed || ep?.embed || ep?.url_embed
+              || (genericUrl && !m3u8 ? genericUrl : ''));
+            if (m3u8 || embed) {
               eps.push({
-                label: ep.name || `Tập ${i + 1}`,
-                m3u8: ep.link_m3u8 || '',
-                embed: ep.link_embed || '',
-                serverName: server.server_name || 'Server 1',
+                label: String(ep?.name || ep?.label || ep?.episode || `Tập ${i + 1}`),
+                m3u8,
+                embed,
+                serverName: String(server?.server_name || server?.name || `Server ${serverIndex + 1}`),
               });
             }
           });
         });
         return { movie, episodes: eps };
       };
+      const mergeProviderResults = (results: Array<{
+        provider: string;
+        detail: { movie: any; episodes: Array<{ label: string; m3u8: string; embed: string; serverName: string }> };
+      }>) => {
+        const seenSources = new Set<string>();
+        const episodes = results.flatMap(({ provider, detail }) => detail.episodes.flatMap((episode) => {
+          const sourceKey = `${episode.m3u8}\n${episode.embed}`;
+          if (seenSources.has(sourceKey)) return [];
+          seenSources.add(sourceKey);
+          return [{ ...episode, serverName: `${provider} · ${episode.serverName}` }];
+        }));
+        return { movie: results[0].detail.movie, episodes };
+      };
 
-      const cleanSlug = (slug || '').replace(/^https?:\/\/[^\/]+\//, '').replace(/\.html$/, '').replace(/^\/+/, '');
       if (cleanSlug) {
-        const res = await fetch(`https://phimapi.com/phim/${encodeURIComponent(cleanSlug)}`);
-        if (res.ok) {
-          const parsed = parseDetailPayload(await res.json());
-          if (parsed && parsed.episodes.length > 0) {
-            setCinemaEpisodes(parsed.episodes);
-            setCinemaSelectedEpisode(0);
-            setCinemaIsLoadingDetail(false);
-            return parsed;
+        const directResults: Array<{
+          provider: string;
+          detail: { movie: any; episodes: Array<{ label: string; m3u8: string; embed: string; serverName: string }> };
+        }> = [];
+        for (const provider of orderedProviders) {
+          try {
+            const payload = await fetchJson(`${provider.detail(cleanSlug)}?_t=${Date.now()}`);
+            const parsed = parseDetailPayload(payload, cleanSlug);
+            if (parsed?.episodes.length) {
+              directResults.push({ provider: provider.name, detail: parsed });
+            }
+          } catch (error) {
+            console.warn(`[CineFree ${provider.name} movie detail]`, error);
           }
+        }
+        if (directResults.length > 0) {
+          const merged = mergeProviderResults(directResults);
+          setCinemaEpisodes(merged.episodes);
+          setCinemaSelectedEpisode(0);
+          setCinemaIsLoadingDetail(false);
+          return merged;
         }
       }
 
-      // Nếu slug không khớp trên PhimAPI -> chỉ nhận kết quả tìm kiếm khớp đúng tên phim
       const kw = (fallbackTitle || cleanSlug.replace(/-/g, ' ')).trim();
       if (kw) {
-        const normVn = (s: string) =>
-          String(s || '')
-            .normalize('NFD')
-            .replace(/[\u0300-\u036f]/g, '')
-            .replace(/đ/g, 'd')
-            .replace(/Đ/g, 'D')
-            .toLowerCase()
-            .replace(/[^a-z0-9\s]/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim();
-        const baseKw = normVn(kw.replace(/\(.*?\)/g, '').split(':')[0]);
-        const sRes = await fetch(`https://phimapi.com/v1/api/tim-kiem?keyword=${encodeURIComponent(kw)}&limit=10`);
-        if (sRes.ok) {
-          const sJson = await sRes.json();
-          const items = Array.isArray(sJson?.data?.items) ? sJson.data.items : [];
-          const matchedItem = items.find((it: any) => {
-            const n = normVn(it?.name || '');
-            const o = normVn(it?.origin_name || '');
-            return baseKw.length >= 2 && (n === baseKw || n.includes(baseKw) || o === baseKw || o.includes(baseKw));
-          });
-          if (matchedItem?.slug) {
-            const dRes = await fetch(`https://phimapi.com/phim/${encodeURIComponent(matchedItem.slug)}`);
-            if (dRes.ok) {
-              const parsed = parseDetailPayload(await dRes.json());
-              if (parsed) {
-                setCinemaEpisodes(parsed.episodes);
-                setCinemaSelectedEpisode(0);
-                setCinemaIsLoadingDetail(false);
-                return parsed;
+        const searchResults: Array<{
+          provider: string;
+          detail: { movie: any; episodes: Array<{ label: string; m3u8: string; embed: string; serverName: string }> };
+        }> = [];
+        for (const provider of orderedProviders) {
+          try {
+            const searchPayload = await fetchJson(`${provider.search(kw)}&_t=${Date.now()}`);
+            const rawItems = searchPayload?.data?.items || searchPayload?.items || [];
+            const items = Array.isArray(rawItems) ? rawItems : Object.values(rawItems);
+            const matchedItem = items.find((it: any) => {
+              const names = [it?.name, it?.origin_name, it?.original_name];
+              return names.some((name: unknown) => normalizeMovieTitleForLookup(name) === requestedTitle)
+                || String(it?.slug || '').toLowerCase() === cleanSlug.toLowerCase();
+            });
+            if (matchedItem?.slug) {
+              const payload = await fetchJson(`${provider.detail(matchedItem.slug)}?_t=${Date.now()}`);
+              const parsed = parseDetailPayload(payload, matchedItem.slug);
+              if (parsed?.episodes.length) {
+                searchResults.push({ provider: provider.name, detail: parsed });
               }
             }
+          } catch (error) {
+            console.warn(`[CineFree ${provider.name} movie search]`, error);
           }
         }
+        if (searchResults.length > 0) {
+          const merged = mergeProviderResults(searchResults);
+          setCinemaEpisodes(merged.episodes);
+          setCinemaSelectedEpisode(0);
+          setCinemaIsLoadingDetail(false);
+          return merged;
+        }
       }
-    } catch {}
+    } catch (error) {
+      console.warn('[CineFree Movie Detail]', error);
+    }
     setCinemaIsLoadingDetail(false);
     return null;
   };
@@ -3597,7 +4990,11 @@ function CinemaApp() {
     setCinemaSelectedEpisode(0);
     setIsPlayingDetailTrailer(false);
     setCinemaShowDetail(true);
-    const detail = await fetchCinemaMovieDetail(movieData.slug || movieData.code || '', movieData.title || movieData.name);
+    const detail = await fetchCinemaMovieDetail(
+      movieData.slug || movieData.code || '',
+      movieData.title || movieData.name,
+      movieData.source
+    );
     if (detail && detail.movie) {
       const m = detail.movie;
       const pUrl = m.poster_url ? normalizePosterUrl(m.poster_url) : undefined;
@@ -3607,11 +5004,18 @@ function CinemaApp() {
         ...m,
         poster_url: pUrl || prev?.poster_url,
         thumb_url: tUrl || prev?.thumb_url,
-        synopsis: (m.content || '').replace(/<[^>]*>?/gm, '').trim() || prev?.synopsis,
-        director: Array.isArray(m.director) ? m.director.join(', ') : (m.director || prev?.director),
-        cast: Array.isArray(m.actor) ? m.actor.join(', ') : (m.actor || prev?.cast),
-        country: Array.isArray(m.country) ? m.country.map((c: any) => c.name).join(', ') : prev?.country,
-        category: Array.isArray(m.category) ? m.category.map((c: any) => c.name).join(', ') : prev?.category,
+        synopsis: movieMetadataText(m.content || m.description || prev?.synopsis).replace(/<[^>]*>?/gm, '').trim(),
+        director: movieMetadataText(m.director || prev?.director),
+        cast: movieMetadataText(m.actor || m.cast || prev?.cast),
+        country: movieMetadataText(m.country || prev?.country),
+        category: movieMetadataText(m.category || prev?.category),
+        genres: movieMetadataText(m.category || m.genres || prev?.genres),
+        original_title: movieMetadataText(m.origin_name || prev?.original_title),
+        quality: movieMetadataText(m.quality || prev?.quality),
+        language: movieMetadataText(m.lang || m.language || prev?.language),
+        type: movieMetadataText(m.type || prev?.type),
+        episode_current: movieMetadataText(m.episode_current || prev?.episode_current),
+        rating: m.tmdb?.vote_average ? String(m.tmdb.vote_average) : movieMetadataText(prev?.rating),
         episodes: detail.episodes,
       }));
     }
@@ -3731,6 +5135,248 @@ function CinemaApp() {
     playAppleNotificationSound('success');
   };
 
+  const uniqueCinemaEpisodeCount = new Set(
+    cinemaEpisodes.map((episode) => episode.label.trim().toLowerCase())
+  ).size;
+
+  const handleAutoAddBatch = useCallback(async (): Promise<number> => {
+    if (autoAddInFlightRef.current) return 0;
+    autoAddInFlightRef.current = true;
+    setAutoAddIsBusy(true);
+    try {
+      const databaseCatalog = await fetchBackendMovieCatalog();
+      const knownCodes = new Set(
+        databaseCatalog.map((movie: any) =>
+          normalizeMovieIdentity(movie.code || movie.slug).replace(/\s+/g, '-')
+        )
+      );
+      const knownTitles = new Set(
+        databaseCatalog.map((movie: any) => normalizeMovieIdentity(movie.title || movie.name))
+      );
+      const candidates: any[] = [];
+      const candidateCodes = new Set<string>();
+      const isVietnameseMovie = (item: any) => {
+        const countries = Array.isArray(item.country) ? item.country : [];
+        return countries.some((country: any) => {
+          const name = normalizeMovieIdentity(country?.name || country);
+          const slug = normalizeMovieIdentity(country?.slug || '');
+          return name === 'viet nam' || name === 'vietnam' || slug === 'viet nam' || slug === 'vietnam';
+        });
+      };
+      if (autoAddRegion === 'vietnam') {
+        const sourceUrl = /^https?:\/\//i.test(scraperUrlInput.trim())
+          ? scraperUrlInput.trim()
+          : `https://${scraperUrlInput.trim()}`;
+        let sourceHost = '';
+        try {
+          sourceHost = new URL(sourceUrl).hostname.toLowerCase();
+        } catch {
+          throw new Error('URL nguồn GhienPhimz không hợp lệ.');
+        }
+        if (sourceHost !== 'ghienphimz.lat' && sourceHost !== 'www.ghienphimz.lat') {
+          throw new Error('Chế độ phim Việt Nam cần URL nguồn ghienphimz.lat.');
+        }
+        const response = await fetch(`${CINEFREE_API_BASE_URL}/movies/import-ghien-vietnam`, {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ limit: autoAddBatchSize }),
+        });
+        if (!response.ok) {
+          let backendMessage = '';
+          try {
+            const errorPayload = await response.json();
+            backendMessage = String(errorPayload?.message || errorPayload?.error || '');
+          } catch {
+            backendMessage = '';
+          }
+          throw new Error(`Backend import phim GhienPhimz trả về HTTP ${response.status}${backendMessage ? `: ${backendMessage}` : ''}.`);
+        }
+        const payload = await response.json();
+        const addedMovies = payload?.data?.movies;
+        const addedCount = Number(payload?.data?.added || 0);
+        if (!Array.isArray(addedMovies) || addedCount < 0) {
+          throw new Error('Backend trả về dữ liệu nhập phim Việt Nam không hợp lệ.');
+        }
+        if (addedCount === 0) {
+          setAutoAddStatus(`Đã kiểm tra ${Number(payload?.data?.available || 0)} phim Việt từ GhienPhimz; hiện không còn phim mới chưa có trong database.`);
+          return 0;
+        }
+
+        let updatedCatalog: Array<Record<string, any>>;
+        try {
+          updatedCatalog = await fetchBackendMovieCatalog();
+        } catch (error) {
+          console.warn('[CineFree GhienPhimz Catalog Refresh]', error);
+          updatedCatalog = [...serverCatalogMovies];
+          const knownCodes = new Set(updatedCatalog.map((movie: any) =>
+            normalizeMovieIdentity(movie.code || movie.slug).replace(/\s+/g, '-')
+          ));
+          for (const movie of addedMovies) {
+            const code = normalizeMovieIdentity(movie.slug).replace(/\s+/g, '-');
+            if (code && !knownCodes.has(code)) {
+              updatedCatalog.unshift({
+                ...movie,
+                code: movie.slug,
+                name: movie.title,
+                image: movie.poster_url || '',
+                banner: movie.poster_url || '',
+                views: '0',
+                duration: '',
+                rating: '',
+                chapter: '',
+                director: '',
+                cast: '',
+                type: 'single',
+                category: 'Phim Việt Nam',
+                genres: 'Phim Việt Nam',
+                country: 'Việt Nam',
+                embedUrl: '',
+                streamUrl: '',
+                hlsUrl: '',
+              });
+              knownCodes.add(code);
+            }
+          }
+        }
+        setServerCatalogMovies(updatedCatalog);
+        setIsServerCatalogReady(true);
+        void AsyncStorage.setItem(SERVER_MOVIE_CATALOG_CACHE_KEY, JSON.stringify(updatedCatalog))
+          .catch((error) => console.warn('[CineFree Auto Add Cache]', error));
+        setAutoAddStatus(`Đã cào API GhienPhimz và thêm ${addedCount} phim Việt Nam vào database/trang chủ.`);
+        return addedCount;
+      }
+
+      const sourceHost = scraperUrlInput.toLowerCase();
+      let activeApiBase = sourceHost.includes('ophim')
+        ? 'https://ophim1.com'
+        : 'https://phimapi.com';
+      const listEndpoint = 'v1/api/danh-sach/phim-moi-cap-nhat';
+
+      for (let page = 1; page <= 30 && candidates.length < autoAddBatchSize; page += 1) {
+        let response = await fetch(`${activeApiBase}/${listEndpoint}?page=${page}`);
+        if (!response.ok && activeApiBase === 'https://ophim1.com') {
+          activeApiBase = 'https://phimapi.com';
+          response = await fetch(`${activeApiBase}/${listEndpoint}?page=${page}`);
+        }
+        if (!response.ok) {
+          throw new Error(`Nguồn phim trả về HTTP ${response.status}.`);
+        }
+        const payload = await response.json();
+        const items = payload?.data?.items;
+        if (!Array.isArray(items)) {
+          throw new Error('Dữ liệu danh sách phim từ PhimAPI không hợp lệ.');
+        }
+        for (const item of items) {
+          const code = normalizeMovieIdentity(item?.slug).replace(/\s+/g, '-');
+          const title = normalizeMovieIdentity(item?.name);
+          if (!code || !title || knownCodes.has(code) || knownTitles.has(title) || candidateCodes.has(code)) continue;
+          if (autoAddRegion === 'international' && (!Array.isArray(item.country) || item.country.length === 0 || isVietnameseMovie(item))) continue;
+          candidateCodes.add(code);
+          candidates.push(item);
+        }
+        if (!items.length) break;
+      }
+
+      for (let index = candidates.length - 1; index > 0; index -= 1) {
+        const swapIndex = Math.floor(Math.random() * (index + 1));
+        [candidates[index], candidates[swapIndex]] = [candidates[swapIndex], candidates[index]];
+      }
+      const selectedImgBase = activeApiBase.includes('ophim')
+        ? 'https://img.ophim.live/uploads/movies/'
+        : 'https://phimimg.com/';
+      const selectedMovies = candidates.slice(0, autoAddBatchSize).map((item: any) => {
+        const posterPath = String(item.poster_url || item.thumb_url || '').trim();
+        const posterUrl = !posterPath
+          ? ''
+          : /^https?:\/\//i.test(posterPath)
+            ? posterPath
+            : `${selectedImgBase}${posterPath.replace(/^\/+/, '')}`;
+        const rating = Number(item.tmdb?.vote_average || item.imdb?.vote_average || 0);
+        return {
+          code: String(item.slug).trim().toLowerCase(),
+          slug: String(item.slug).trim().toLowerCase(),
+          title: String(item.name).trim(),
+          name: String(item.name).trim(),
+          original_title: movieMetadataText(item.origin_name).trim(),
+          origin_name: movieMetadataText(item.origin_name).trim(),
+          image: posterUrl,
+          poster_url: posterUrl,
+          description: '',
+          year: movieMetadataText(item.year),
+          duration: movieMetadataText(item.time),
+          rating: rating > 0 ? String(rating) : '',
+          chapter: movieMetadataText(item.episode_current),
+          type: movieMetadataText(item.type),
+          category: movieMetadataText(item.category),
+          genres: movieMetadataText(item.category),
+          country: movieMetadataText(item.country),
+        };
+      });
+
+      if (selectedMovies.length === 0) {
+        throw new Error('Không còn phim mới phù hợp với lựa chọn và chưa có trong database.');
+      }
+
+      await syncMovieMetadataToBackend(selectedMovies);
+      const updatedCatalog = [...databaseCatalog];
+      const updatedCodes = new Set(
+        updatedCatalog.map((movie: any) =>
+          normalizeMovieIdentity(movie.code || movie.slug).replace(/\s+/g, '-')
+        )
+      );
+      for (const movie of selectedMovies) {
+        const code = normalizeMovieIdentity(movie.code).replace(/\s+/g, '-');
+        if (code && !updatedCodes.has(code)) {
+          updatedCatalog.unshift(movie);
+          updatedCodes.add(code);
+        }
+      }
+      setServerCatalogMovies(updatedCatalog);
+      setIsServerCatalogReady(true);
+      void AsyncStorage.setItem(SERVER_MOVIE_CATALOG_CACHE_KEY, JSON.stringify(updatedCatalog))
+        .catch((error) => console.warn('[CineFree Auto Add Cache]', error));
+      setAutoAddStatus(`Đã thêm ${selectedMovies.length} phim vào kho chung.`);
+      return selectedMovies.length;
+    } finally {
+      autoAddInFlightRef.current = false;
+      setAutoAddIsBusy(false);
+    }
+  }, [autoAddBatchSize, autoAddRegion, scraperUrlInput]);
+
+  const autoAddBatchRef = useRef(handleAutoAddBatch);
+  autoAddBatchRef.current = handleAutoAddBatch;
+  useEffect(() => {
+    if (!autoAddIsRunning) return;
+    let cancelled = false;
+    const addAndScheduleNextBatch = async () => {
+      let nextDelay = 30_000;
+      try {
+        await autoAddBatchRef.current();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Lỗi không xác định.';
+        console.warn('[CineFree Auto Add]', error);
+        setAutoAddStatus(`Lỗi: ${message}`);
+        if (/HTTP 429\b/.test(message)) {
+          nextDelay = 15 * 60_000;
+          setAutoAddStatus('Backend đang giới hạn đồng bộ (HTTP 429). Tạm chờ 15 phút trước khi thử lại; cần cập nhật giới hạn trên hosting.');
+        } else if (/hiện không còn phim mới|không còn phim mới phù hợp/i.test(message)) {
+          nextDelay = 5 * 60_000;
+          setAutoAddStatus('Đã kiểm tra hết danh sách hiện có; sẽ tìm phim Việt Nam mới lại sau 5 phút.');
+        }
+      }
+      if (!cancelled) {
+        autoAddTimerRef.current = setTimeout(addAndScheduleNextBatch, nextDelay);
+      }
+    };
+    void addAndScheduleNextBatch();
+    return () => {
+      cancelled = true;
+      if (autoAddTimerRef.current) {
+        clearTimeout(autoAddTimerRef.current);
+        autoAddTimerRef.current = null;
+      }
+    };
+  }, [autoAddIsRunning]);
 
   return (
     <View style={{ flex: 1, backgroundColor: isLight ? themeBgLight : themeBgDark }}>
@@ -3798,18 +5444,44 @@ function CinemaApp() {
 
               <TouchableOpacity
                 activeOpacity={0.75}
+                onPress={openNotifications}
+                accessibilityRole="button"
+                accessibilityLabel={`Thông báo, ${unreadMovieNotifications.length} phim mới chưa xem`}
+                style={{ padding: 4, position: 'relative' }}
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              >
+                <Svg width={25} height={25} viewBox="0 0 24 24" fill="none">
+                  <SvgPath
+                    d="M18 8A6 6 0 006 8C6 15 3 15 3 17H21C21 15 18 15 18 8ZM10 21H14"
+                    stroke={activeMainTab === 'notifications' ? themePalette.accent : (isLight ? '#111116' : '#FFFFFF')}
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </Svg>
+                {unreadMovieNotifications.length > 0 && (
+                  <View style={{ position: 'absolute', top: 1, right: 1, minWidth: 9, height: 9, borderRadius: 5, backgroundColor: '#FF453A', borderWidth: 1.5, borderColor: themePalette.surface }} />
+                )}
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                activeOpacity={0.75}
                 onPress={() => setActiveMainTab('profile')}
                 style={{ padding: 2, position: 'relative' }}
                 hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
               >
-                <Svg width={33} height={33} viewBox="0 0 24 24" fill="none">
-                  <SvgCircle cx="12" cy="12" r="10.5" fill={themePalette.accent} />
-                  <SvgCircle cx="12" cy="9" r="3.3" fill="#FFFFFF" />
-                  <SvgPath
-                    d="M6.4 18.3C7.3 15.6 9.5 14.2 12 14.2C14.5 14.2 16.7 15.6 17.6 18.3"
-                    fill="#FFFFFF"
-                  />
-                </Svg>
+                {isUserLoggedIn ? (
+                  <ProfileAvatar value={userProfileAvatar} name={userProfileName} size={33} />
+                ) : (
+                  <Svg width={33} height={33} viewBox="0 0 24 24" fill="none">
+                    <SvgCircle cx="12" cy="12" r="10.5" fill={themePalette.accent} />
+                    <SvgCircle cx="12" cy="9" r="3.3" fill="#FFFFFF" />
+                    <SvgPath
+                      d="M6.4 18.3C7.3 15.6 9.5 14.2 12 14.2C14.5 14.2 16.7 15.6 17.6 18.3"
+                      fill="#FFFFFF"
+                    />
+                  </Svg>
+                )}
                 <View
                   style={{
                     position: 'absolute',
@@ -4907,6 +6579,203 @@ function CinemaApp() {
             );
           })()}
 
+          {activeMainTab === 'discover' && (
+            <ScrollView
+              style={{ flex: 1, backgroundColor: themePalette.bg }}
+              contentContainerStyle={{ padding: 16, paddingBottom: 110, gap: 14 }}
+              showsVerticalScrollIndicator={false}
+            >
+              <View style={{ paddingVertical: 8 }}>
+                <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 26, fontWeight: '900', letterSpacing: -0.5 }}>Khám Phá</Text>
+                <Text style={{ color: '#8E8E93', fontSize: 13, marginTop: 4 }}>Chuyện phim, gợi ý hay và cộng đồng CineFree.</Text>
+              </View>
+
+              <View style={{ padding: 15, borderRadius: 20, backgroundColor: themePalette.card, borderWidth: 1, borderColor: themePalette.border }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+                  <ProfileAvatar value={isUserLoggedIn ? userProfileAvatar : 'preset:cinema'} name={userProfileName} size={38} />
+                  <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 14, fontWeight: '800' }}>
+                    {isUserLoggedIn ? `Chia sẻ cùng CineFree, ${userProfileName}` : 'Bạn đang nghĩ gì về phim?'}
+                  </Text>
+                </View>
+                <TextInput
+                  value={discoverPostInput}
+                  onChangeText={setDiscoverPostInput}
+                  multiline
+                  maxLength={500}
+                  editable={!isFreeDiscoverPostLimitReached}
+                  placeholder={isFreeDiscoverPostLimitReached ? 'Bạn đã dùng hết lượt đăng hôm nay.' : 'Chia sẻ cảm nhận hoặc gợi ý phim...'}
+                  placeholderTextColor="#8E8E93"
+                  style={{
+                    minHeight: 82,
+                    padding: 12,
+                    borderRadius: 14,
+                    color: isLight ? '#1C1C1E' : '#FFFFFF',
+                    backgroundColor: isLight ? '#F2F2F7' : 'rgba(255,255,255,0.06)',
+                    textAlignVertical: 'top',
+                    fontSize: 13,
+                  }}
+                />
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 10 }}>
+                  <View style={{ flex: 1, paddingRight: 8 }}>
+                    <Text style={{ color: '#8E8E93', fontSize: 11 }}>
+                      {hasPaidDiscoverEntitlement ? 'VIP · Không giới hạn bài đăng' : `Free · ${discoverPostsToday}/${FREE_DAILY_DISCOVER_POST_LIMIT} bài hôm nay`}
+                    </Text>
+                    <Text style={{ color: '#8E8E93', fontSize: 10, marginTop: 2 }}>{discoverPostInput.length}/500 · Lưu trên thiết bị này</Text>
+                  </View>
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    disabled={!isFreeDiscoverPostLimitReached && !discoverPostInput.trim()}
+                    onPress={() => {
+                      if (isFreeDiscoverPostLimitReached) {
+                        setProfileSubSection('vip');
+                        setActiveMainTab('profile');
+                        return;
+                      }
+                      void handlePublishDiscoverPost();
+                    }}
+                    style={{ paddingHorizontal: 16, paddingVertical: 9, borderRadius: 18, backgroundColor: isFreeDiscoverPostLimitReached || discoverPostInput.trim() ? themePalette.accent : (isLight ? '#E5E5EA' : '#38383A') }}
+                  >
+                    <Text style={{ color: isFreeDiscoverPostLimitReached || discoverPostInput.trim() ? '#FFFFFF' : '#8E8E93', fontSize: 12, fontWeight: '800' }}>
+                      {isFreeDiscoverPostLimitReached ? 'Nâng cấp VIP' : 'Đăng bài'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              <View>
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                  <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 17, fontWeight: '900' }}>Đang được khám phá</Text>
+                  <Text style={{ color: '#8E8E93', fontSize: 11 }}>Phim trong kho CineFree</Text>
+                </View>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 11 }}>
+                  {allCatalogMovies.slice(0, 10).map((movie: any, index: number) => (
+                    <TouchableOpacity
+                      key={`discover-movie-${movie.code || movie.slug || index}`}
+                      activeOpacity={0.85}
+                      onPress={() => handleCinemaSelectMovie(movie)}
+                      style={{ width: 128, overflow: 'hidden', borderRadius: 15, backgroundColor: themePalette.card, borderWidth: 1, borderColor: themePalette.border }}
+                    >
+                      <Image source={{ uri: getCinemaMovieImage(movie) }} style={{ width: '100%', height: 164, backgroundColor: themePalette.surface }} resizeMode="cover" />
+                      <View style={{ padding: 9 }}>
+                        <Text numberOfLines={1} style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12, fontWeight: '800' }}>{movie.title || movie.name}</Text>
+                        <Text numberOfLines={1} style={{ color: '#8E8E93', fontSize: 10, marginTop: 3 }}>{movie.year || 'Phim mới'} · ★ {movie.rating || '—'}</Text>
+                      </View>
+                    </TouchableOpacity>
+                  ))}
+                </ScrollView>
+              </View>
+
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9, marginTop: 2 }}>
+                <View style={{ width: 4, height: 22, borderRadius: 2, backgroundColor: themePalette.accent }} />
+                <View>
+                  <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 17, fontWeight: '900' }}>Bảng tin cộng đồng</Text>
+                  <Text style={{ color: '#8E8E93', fontSize: 11 }}>Bài viết được lưu cục bộ trên thiết bị này</Text>
+                </View>
+              </View>
+
+              {discoverPosts.length === 0 ? (
+                <View style={{ alignItems: 'center', padding: 24, borderRadius: 18, backgroundColor: themePalette.card, borderWidth: 1, borderColor: themePalette.border }}>
+                  <Svg width={34} height={34} viewBox="0 0 24 24" fill="none">
+                    <SvgCircle cx="9" cy="8" r="3" stroke="#8E8E93" strokeWidth="1.7" />
+                    <SvgCircle cx="17" cy="9" r="2.3" stroke="#8E8E93" strokeWidth="1.7" />
+                    <SvgPath d="M3 20C3 16.7 5.7 14 9 14C12.3 14 15 16.7 15 20M14.5 14.5C17.8 13.9 21 16.3 21 19.5" stroke="#8E8E93" strokeWidth="1.7" strokeLinecap="round" />
+                  </Svg>
+                  <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 14, fontWeight: '800', marginTop: 10 }}>Bắt đầu cuộc trò chuyện</Text>
+                  <Text style={{ color: '#8E8E93', fontSize: 12, textAlign: 'center', marginTop: 4 }}>Chia sẻ review đầu tiên. Bài đăng hiện chỉ hiển thị trên thiết bị này; bảng tin dùng chung cần máy chủ cộng đồng.</Text>
+                </View>
+              ) : discoverPosts.map((post) => (
+                <View key={post.id} style={{ padding: 15, borderRadius: 18, backgroundColor: themePalette.card, borderWidth: 1, borderColor: themePalette.border }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9, marginBottom: 10 }}>
+                    <View style={{ width: 34, height: 34, borderRadius: 17, backgroundColor: themePalette.accent, alignItems: 'center', justifyContent: 'center' }}>
+                      <Text style={{ color: '#FFFFFF', fontSize: 14, fontWeight: '800' }}>{(post.author[0] || 'C').toUpperCase()}</Text>
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12.5, fontWeight: '800' }}>{post.author}</Text>
+                      <Text style={{ color: '#8E8E93', fontSize: 10 }}>{new Date(post.createdAt).toLocaleString('vi-VN')}</Text>
+                    </View>
+                    <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                      <SvgCircle cx="5" cy="12" r="1" fill="#8E8E93" />
+                      <SvgCircle cx="12" cy="12" r="1" fill="#8E8E93" />
+                      <SvgCircle cx="19" cy="12" r="1" fill="#8E8E93" />
+                    </Svg>
+                  </View>
+                  <Text style={{ color: isLight ? '#3A3A3C' : '#E5E5EA', fontSize: 13, lineHeight: 20 }}>{post.text}</Text>
+                  <View style={{ height: 1, backgroundColor: themePalette.border, marginVertical: 12 }} />
+                  <TouchableOpacity onPress={() => { void handleToggleDiscoverPostLike(post.id); }} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, alignSelf: 'flex-start' }}>
+                    <Svg width={17} height={17} viewBox="0 0 24 24" fill={post.liked ? '#FF453A' : 'none'}>
+                      <SvgPath d="M20.84 4.61A5.5 5.5 0 0016.5 2.5C14.76 2.5 13.09 3.31 12 4.58C10.91 3.31 9.24 2.5 7.5 2.5A5.5 5.5 0 002.16 10.61L12 20.45L21.84 10.61A5.5 5.5 0 0020.84 4.61Z" stroke={post.liked ? '#FF453A' : '#8E8E93'} strokeWidth="1.8" />
+                    </Svg>
+                    <Text style={{ color: post.liked ? '#FF453A' : '#8E8E93', fontSize: 11.5, fontWeight: '700' }}>{post.likes > 0 ? `${post.likes} thích` : 'Thích'}</Text>
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </ScrollView>
+          )}
+
+          {activeMainTab === 'notifications' && (
+            <ScrollView
+              style={{ flex: 1, backgroundColor: themePalette.bg }}
+              contentContainerStyle={{ padding: 16, paddingBottom: 110, gap: 12 }}
+              showsVerticalScrollIndicator={false}
+            >
+              <View style={{ paddingVertical: 8, marginBottom: 2 }}>
+                <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 26, fontWeight: '900' }}>Thông Báo</Text>
+                <Text style={{ color: '#8E8E93', fontSize: 13, marginTop: 4 }}>
+                  {Platform.OS === 'web'
+                    ? 'Thông báo nổi trên thiết bị cần chạy ứng dụng iOS hoặc Android.'
+                    : notificationsPermissionGranted
+                      ? 'Thông báo trên thiết bị đang được bật.'
+                      : 'Thông báo trên thiết bị đang tắt hoặc chưa được cấp quyền.'}
+                </Text>
+              </View>
+
+              <View style={{ padding: 14, borderRadius: 17, backgroundColor: themePalette.card, borderWidth: 1, borderColor: themePalette.border, flexDirection: 'row', alignItems: 'flex-start', gap: 11 }}>
+                <View style={{ width: 36, height: 36, borderRadius: 12, backgroundColor: 'rgba(255,159,10,0.14)', alignItems: 'center', justifyContent: 'center' }}>
+                  <Svg width={19} height={19} viewBox="0 0 24 24" fill="none">
+                    <SvgPath d="M12 22S20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" stroke="#FF9F0A" strokeWidth="1.8" strokeLinejoin="round" />
+                    <SvgPath d="M12 8V12M12 16H12.01" stroke="#FF9F0A" strokeWidth="2" strokeLinecap="round" />
+                  </Svg>
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 13, fontWeight: '800' }}>Thông báo từ Admin</Text>
+                  <Text style={{ color: '#8E8E93', fontSize: 12, lineHeight: 18, marginTop: 4 }}>
+                    Thông báo admin nổi trên điện thoại cần máy chủ gửi push và đăng ký thiết bị. Phần máy chủ này chưa được kết nối nên app hiện chưa thể nhận thông báo admin trực tuyến.
+                  </Text>
+                </View>
+              </View>
+
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 }}>
+                <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 17, fontWeight: '900' }}>Phim mới được thêm</Text>
+                <Text style={{ color: '#8E8E93', fontSize: 11 }}>{newlyAddedMovies.length} phim</Text>
+              </View>
+
+              {newlyAddedMovies.length === 0 ? (
+                <View style={{ padding: 22, borderRadius: 17, backgroundColor: themePalette.card, borderWidth: 1, borderColor: themePalette.border, alignItems: 'center' }}>
+                  <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 13, fontWeight: '800' }}>Chưa có cập nhật phim mới</Text>
+                  <Text style={{ color: '#8E8E93', fontSize: 11.5, textAlign: 'center', marginTop: 5 }}>Khi có phim mới từ nguồn dữ liệu, cập nhật sẽ hiển thị ở đây.</Text>
+                </View>
+              ) : newlyAddedMovies.slice(0, 30).map((movie: any) => {
+                const id = String(movie.code || movie.slug || movie.title || '');
+                const isRead = readMovieNotificationIds.includes(id);
+                return (
+                  <TouchableOpacity
+                    key={`notification-${id}`}
+                    activeOpacity={0.82}
+                    onPress={() => handleCinemaSelectMovie(movie)}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 11, padding: 11, borderRadius: 16, backgroundColor: themePalette.card, borderWidth: 1, borderColor: themePalette.border }}
+                  >
+                    <Image source={{ uri: getCinemaMovieImage(movie) }} style={{ width: 50, height: 68, borderRadius: 9, backgroundColor: themePalette.surface }} resizeMode="cover" />
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12.5, fontWeight: '800' }} numberOfLines={2}>{movie.title || movie.name || 'Phim mới'}</Text>
+                      <Text style={{ color: '#8E8E93', fontSize: 10.5, marginTop: 4 }}>{movie.year || 'Mới cập nhật'} · Nhấn để xem chi tiết</Text>
+                    </View>
+                    <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: isRead ? 'transparent' : themePalette.accent }} />
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          )}
+
           {/* ═══════════════════════════════════════════════════════════════ */}
           {/* TAB 2: PHÒNG XEM PHIM (CINEMA ROOMS - XEM CHUNG)                */}
           {/* ═══════════════════════════════════════════════════════════════ */}
@@ -5301,17 +7170,21 @@ function CinemaApp() {
               {/* THANH CHUYỂN TAB KHO PHIM TRÊN CÙNG: XEM SAU / LỊCH SỬ / YÊU THÍCH / CÀO API */}
               <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, marginBottom: 14 }}>
                 {[
-                  { key: 'watchLater', label: `Xem Sau (${watchLaterMovies.length})` },
-                  { key: 'history', label: `Lịch Sử (${userWatchHistory.length})` },
-                  { key: 'favorites', label: `Yêu Thích (${favoriteMovies.length})` },
+                  { key: 'watchLater', label: `Xem Sau (${isUserLoggedIn ? watchLaterMovies.length : '—'})` },
+                  { key: 'history', label: `Lịch Sử (${isUserLoggedIn ? userWatchHistory.length : '—'})` },
+                  { key: 'favorites', label: `Yêu Thích (${isUserLoggedIn ? favoriteMovies.length : '—'})` },
                   { key: 'scraper', label: 'Cào API' },
+                  { key: 'addMovie', label: 'Add Movie' },
                 ].map((sub) => {
                   const active = librarySubTab === sub.key;
                   return (
                     <TouchableOpacity
                       key={sub.key}
                       activeOpacity={0.8}
-                      onPress={() => setLibrarySubTab(sub.key as any)}
+                      onPress={() => {
+                        if (sub.key !== 'scraper' && sub.key !== 'addMovie' && !requireUserLogin('kho phim cá nhân')) return;
+                        setLibrarySubTab(sub.key as any);
+                      }}
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
@@ -5327,6 +7200,11 @@ function CinemaApp() {
                       {sub.key === 'scraper' && (
                         <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
                           <SvgPath d="M21 15V19C21 20.1 20.1 21 19 21H5C3.9 21 3 20.1 3 19V15M7 10L12 15M12 15L17 10M12 15V3" stroke={active ? '#FFFFFF' : '#8E8E93'} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                        </Svg>
+                      )}
+                      {sub.key === 'addMovie' && (
+                        <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
+                          <SvgPath d="M12 5V19M5 12H19" stroke={active ? '#FFFFFF' : '#8E8E93'} strokeWidth="2.4" strokeLinecap="round" />
                         </Svg>
                       )}
                       {sub.key === 'watchLater' && (
@@ -5352,6 +7230,102 @@ function CinemaApp() {
                   );
                 })}
               </ScrollView>
+
+              {librarySubTab === 'addMovie' && (
+                <View style={{ backgroundColor: '#121217', borderRadius: 16, padding: 16, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)', marginBottom: 16 }}>
+                  <Text style={{ fontSize: 16, fontWeight: '900', color: '#FFFFFF' }}>Add Movie · Tự thêm vào kho</Text>
+                  <Text style={{ fontSize: 11.5, lineHeight: 17, color: '#8E8E93', marginTop: 5, marginBottom: 14 }}>
+                    Chọn nguồn URL và loại phim. Phim mới sẽ được lưu vào database dùng chung và tự xuất hiện ở trang chủ.
+                  </Text>
+
+                  <Text style={{ fontSize: 11, fontWeight: '700', color: '#8E8E93', marginBottom: 6 }}>ĐƯỜNG DẪN URL WEB NGUỒN</Text>
+                  <TextInput
+                    style={{ color: '#FFFFFF', fontSize: 12.5, backgroundColor: '#1C1C24', borderRadius: 10, borderWidth: 1, borderColor: 'rgba(0,122,255,0.4)', paddingHorizontal: 12, height: 44, marginBottom: 14 }}
+                    placeholder="Nhập URL nguồn phim"
+                    placeholderTextColor="#8E8E93"
+                    value={scraperUrlInput}
+                    onChangeText={setScraperUrlInput}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+
+                  <Text style={{ fontSize: 11, fontWeight: '700', color: '#8E8E93', marginBottom: 7 }}>LOẠI PHIM</Text>
+                  <View style={{ flexDirection: 'row', gap: 7, marginBottom: 14 }}>
+                    {([
+                      ['random', 'Ngẫu nhiên'],
+                      ['international', 'Quốc tế'],
+                      ['vietnam', 'Việt Nam'],
+                    ] as const).map(([region, label]) => {
+                      const selected = autoAddRegion === region;
+                      return (
+                        <TouchableOpacity
+                          key={region}
+                          onPress={() => setAutoAddRegion(region)}
+                          style={{ flex: 1, alignItems: 'center', paddingVertical: 9, borderRadius: 9, backgroundColor: selected ? '#007AFF' : '#1C1C24', borderWidth: 1, borderColor: selected ? '#007AFF' : 'rgba(255,255,255,0.08)' }}
+                        >
+                          <Text style={{ fontSize: 11, fontWeight: selected ? '800' : '600', color: selected ? '#FFFFFF' : '#9CA3AF' }}>{label}</Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+
+                  <Text style={{ fontSize: 11, fontWeight: '700', color: '#8E8E93', marginBottom: 7 }}>SỐ PHIM MỖI LƯỢT (CHU KỲ 30 GIÂY)</Text>
+                  <View style={{ flexDirection: 'row', gap: 8, marginBottom: 14 }}>
+                    {([5, 10, 20] as const).map((count) => {
+                      const selected = autoAddBatchSize === count;
+                      return (
+                        <TouchableOpacity
+                          key={count}
+                          onPress={() => setAutoAddBatchSize(count)}
+                          style={{ flex: 1, alignItems: 'center', paddingVertical: 9, borderRadius: 9, backgroundColor: selected ? '#E50914' : '#1C1C24', borderWidth: 1, borderColor: selected ? '#E50914' : 'rgba(255,255,255,0.08)' }}
+                        >
+                          <Text style={{ fontSize: 12, fontWeight: '800', color: selected ? '#FFFFFF' : '#9CA3AF' }}>{count} phim</Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+
+                  <View style={{ flexDirection: 'row', gap: 9 }}>
+                    <TouchableOpacity
+                      disabled={autoAddIsBusy || autoAddIsRunning}
+                      onPress={() => {
+                        void handleAutoAddBatch()
+                          .then((count) => {
+                            if (count > 0) triggerToast(`Đã lưu ${count} phim vào kho chung và trang chủ.`, 'Thêm Phim Thành Công', 'success', 'checkmark-circle');
+                          })
+                          .catch((error) => {
+                            const message = error instanceof Error ? error.message : 'Lỗi không xác định.';
+                            setAutoAddStatus(`Lỗi: ${message}`);
+                            triggerToast(message, 'Không Thêm Được Phim', 'error', 'alert-circle-outline');
+                          });
+                      }}
+                      style={{ flex: 1, alignItems: 'center', justifyContent: 'center', paddingVertical: 12, borderRadius: 10, backgroundColor: autoAddIsBusy || autoAddIsRunning ? '#315b8e' : '#007AFF' }}
+                    >
+                      {autoAddIsBusy && !autoAddIsRunning ? <ActivityIndicator size="small" color="#FFFFFF" /> : <Text style={{ fontSize: 12, fontWeight: '800', color: '#FFFFFF' }}>Thêm ngay</Text>}
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      disabled={autoAddIsBusy && !autoAddIsRunning}
+                      onPress={() => {
+                        if (autoAddIsRunning) {
+                          setAutoAddIsRunning(false);
+                          setAutoAddStatus('Đã dừng Auto Add.');
+                        } else {
+                          setAutoAddStatus('Đang khởi chạy; tự thêm ngay và lặp lại mỗi 30 giây.');
+                          setAutoAddIsRunning(true);
+                        }
+                      }}
+                      style={{ flex: 1, alignItems: 'center', justifyContent: 'center', paddingVertical: 12, borderRadius: 10, backgroundColor: autoAddIsRunning ? '#D92D20' : '#34A853' }}
+                    >
+                      <Text style={{ fontSize: 12, fontWeight: '800', color: '#FFFFFF' }}>{autoAddIsRunning ? 'Dừng Auto Add' : 'Bắt đầu Auto Add'}</Text>
+                    </TouchableOpacity>
+                  </View>
+                  {autoAddStatus ? (
+                    <Text style={{ fontSize: 11, color: autoAddStatus.startsWith('Lỗi:') ? '#FF6B6B' : '#8E8E93', marginTop: 10 }}>
+                      {autoAddStatus}
+                    </Text>
+                  ) : null}
+                </View>
+              )}
 
               {librarySubTab === 'scraper' && (
                 <>
@@ -5698,14 +7672,17 @@ function CinemaApp() {
 
                           <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
                             {(() => {
-                              const itemSlug = (item.slug || '').trim().toLowerCase();
-                              const itemName = (item.name || '').trim().toLowerCase();
-                              const isAlreadyScraped = allCatalogMovies.some(
-                                (m: any) =>
-                                  ((m.code || '').trim().toLowerCase() === itemSlug && itemSlug !== '') ||
-                                  ((m.title || '').trim().toLowerCase() === itemName && itemName !== '')
+                              const itemSlug = normalizeMovieIdentity(item.slug);
+                              const itemName = normalizeMovieIdentity(item.name);
+                              const isAlreadyInDatabase = serverCatalogMovies.some(
+                                (movie: any) => {
+                                  const movieCode = normalizeMovieIdentity(movie.code || movie.slug).replace(/\s+/g, '-');
+                                  const movieTitle = normalizeMovieIdentity(movie.title || movie.name);
+                                  return (itemSlug && movieCode === itemSlug.replace(/\s+/g, '-')) ||
+                                    (itemName && movieTitle === itemName);
+                                }
                               );
-                              if (isAlreadyScraped) {
+                              if (isAlreadyInDatabase) {
                                 return (
                                   <TouchableOpacity
                                     activeOpacity={0.8}
@@ -5724,13 +7701,14 @@ function CinemaApp() {
                                     <Svg width={12} height={12} viewBox="0 0 24 24" fill="#FFFFFF">
                                       <SvgPolygon points="5,3 19,12 5,21" />
                                     </Svg>
-                                    <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#FFFFFF' }}>Xem Tập</Text>
+                                    <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#FFFFFF' }}>Xem Tập</Text>
                                   </TouchableOpacity>
                                 );
                               }
                               return (
                                 <TouchableOpacity
                                   activeOpacity={0.8}
+                                  disabled={isScraping}
                                   onPress={() => {
                                     setScraperMovieNameInput(item.name);
                                     handleExecuteScrape(undefined, 'title', item.name);
@@ -5741,16 +7719,25 @@ function CinemaApp() {
                                     alignItems: 'center',
                                     justifyContent: 'center',
                                     gap: 5,
-                                    backgroundColor: '#007AFF',
+                                    backgroundColor: isScraping ? '#315b8e' : '#007AFF',
                                     paddingHorizontal: 12,
                                     paddingVertical: 8,
                                     borderRadius: 8,
                                   }}
                                 >
-                                  <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
-                                    <SvgPath d="M12 3V15M12 15L7 10M12 15L17 10M4 21H20" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-                                  </Svg>
-                                  <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#FFFFFF' }}>Cào API</Text>
+                                  {isScraping && scrapingMovieTitle === item.name ? (
+                                    <>
+                                      <ActivityIndicator size="small" color="#FFFFFF" />
+                                      <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#FFFFFF' }}>Đang cào...</Text>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
+                                        <SvgPath d="M12 3V15M12 15L7 10M12 15L17 10M4 21H20" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                                      </Svg>
+                                      <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#FFFFFF' }}>Cào API</Text>
+                                    </>
+                                  )}
                                 </TouchableOpacity>
                               );
                             })()}
@@ -5811,6 +7798,7 @@ function CinemaApp() {
                             </TouchableOpacity>
                             <TouchableOpacity
                               onPress={() => {
+                                if (!requireUserLogin('danh sách cá nhân')) return;
                                 const next = customPlaylists.filter((x) => x.id !== pl.id);
                                 setCustomPlaylists(next);
                                 AsyncStorage.setItem('cinema_custom_playlists', JSON.stringify(next)).catch(() => {});
@@ -5859,6 +7847,7 @@ function CinemaApp() {
                       />
                       <TouchableOpacity
                         onPress={() => {
+                          if (!requireUserLogin('danh sách cá nhân')) return;
                           const trimmed = newPlaylistNameInput.trim();
                           if (!trimmed) {
                             triggerToast('Vui lòng nhập tên danh sách!', 'Thiếu Tên', 'warning');
@@ -5918,6 +7907,7 @@ function CinemaApp() {
                               {/* Thích */}
                               <TouchableOpacity
                                 onPress={() => {
+                                  if (!requireUserLogin('danh sách Yêu Thích')) return;
                                   if (isLiked) {
                                     const next = favoriteMovies.filter((f: any) => (f.code || f.slug || f.title) !== mvKey);
                                     setFavoriteMovies(next);
@@ -5940,6 +7930,7 @@ function CinemaApp() {
                               {activePlaylistId === 'all' && customPlaylists.length > 0 && (
                                 <TouchableOpacity
                                   onPress={() => {
+                                    if (!requireUserLogin('danh sách cá nhân')) return;
                                     const targetPl = customPlaylists[0];
                                     const exists = targetPl.movies.some((x: any) => (x.code || x.slug || x.title) === mvKey);
                                     if (exists) {
@@ -6041,6 +8032,7 @@ function CinemaApp() {
                               {/* Lưu Xem Sau */}
                               <TouchableOpacity
                                 onPress={() => {
+                                  if (!requireUserLogin('danh sách Xem Sau')) return;
                                   const mvObj = { code: hKey, title: hItem.title, image: hItem.poster, duration: hItem.duration, streamUrl: hItem.streamUrl || '', embedUrl: hItem.embedUrl || '' };
                                   if (isSaved) {
                                     const next = watchLaterMovies.filter((w: any) => (w.code || w.title) !== hKey && w.title !== hItem.title);
@@ -6063,6 +8055,7 @@ function CinemaApp() {
                               {/* Thích */}
                               <TouchableOpacity
                                 onPress={() => {
+                                  if (!requireUserLogin('danh sách Yêu Thích')) return;
                                   const mvObj = { code: hKey, title: hItem.title, image: hItem.poster, duration: hItem.duration, streamUrl: hItem.streamUrl || '', embedUrl: hItem.embedUrl || '' };
                                   if (isLiked) {
                                     const next = favoriteMovies.filter((f: any) => (f.code || f.title) !== hKey && f.title !== hItem.title);
@@ -6130,6 +8123,7 @@ function CinemaApp() {
                             </TouchableOpacity>
                             <TouchableOpacity
                               onPress={() => {
+                                if (!requireUserLogin('danh sách Yêu Thích')) return;
                                 const next = favoriteMovies.filter((_: any, i: number) => i !== idx);
                                 setFavoriteMovies(next);
                                 AsyncStorage.setItem('cinema_favorite_movies', JSON.stringify(next)).catch(() => {});
@@ -6238,6 +8232,7 @@ function CinemaApp() {
                                   const ep = cinemaEpisodes[cinemaSelectedEpisode];
                                   setCinemaShowDetail(false);
                                   handleWatchDirectly({
+                                    ...cinemaSelectedMovie,
                                     title: `${cinemaSelectedMovie.name || cinemaSelectedMovie.title} - ${ep?.label || 'Tập 1'}`,
                                     streamUrl: ep?.m3u8 || cinemaSelectedMovie.streamUrl || cinemaSelectedMovie.hlsUrl,
                                     embedUrl: ep?.embed || cinemaSelectedMovie.embedUrl,
@@ -6334,23 +8329,61 @@ function CinemaApp() {
                           {cinemaSelectedMovie.name || cinemaSelectedMovie.title}
                         </Text>
                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 5 }}>
-                          <View style={{ backgroundColor: themePalette.accentSoft, paddingHorizontal: 7, paddingVertical: 2, borderRadius: 5 }}>
-                            <Text style={{ fontSize: 10.5, color: themePalette.accent, fontWeight: '900' }}>
-                              ★ {cinemaSelectedMovie.rating || '9.0'}
+                          {cinemaSelectedMovie.rating ? (
+                            <View style={{ backgroundColor: themePalette.accentSoft, paddingHorizontal: 7, paddingVertical: 2, borderRadius: 5 }}>
+                              <Text style={{ fontSize: 10.5, color: themePalette.accent, fontWeight: '800' }}>
+                                ★ {cinemaSelectedMovie.rating}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {cinemaSelectedMovie.year ? (
+                            <Text style={{ fontSize: 11.5, color: '#8E8E93', fontWeight: '600' }}>
+                              {cinemaSelectedMovie.year}
                             </Text>
-                          </View>
-                          <Text style={{ fontSize: 11.5, color: '#8E8E93', fontWeight: '700' }}>
-                            {cinemaSelectedMovie.year || '2025'} • {cinemaSelectedMovie.duration || 'Full HD'}
-                          </Text>
+                          ) : null}
+                          {cinemaSelectedMovie.duration ? (
+                            <Text style={{ fontSize: 11.5, color: '#8E8E93', fontWeight: '600' }}>
+                              {cinemaSelectedMovie.duration}
+                            </Text>
+                          ) : null}
+                          {cinemaSelectedMovie.type ? (
+                            <Text style={{ fontSize: 11.5, color: '#8E8E93', fontWeight: '600' }}>
+                              {cinemaSelectedMovie.type}
+                            </Text>
+                          ) : null}
                         </View>
+                        {cinemaSelectedMovie.original_title && (
+                          <Text numberOfLines={1} style={{ fontSize: 11, color: '#8E8E93', marginTop: 5 }}>
+                            Tên gốc: {cinemaSelectedMovie.original_title}
+                          </Text>
+                        )}
+                        {(cinemaSelectedMovie.genres || cinemaSelectedMovie.category) && (
+                          <Text numberOfLines={2} style={{ fontSize: 11, color: '#8E8E93', marginTop: 4 }}>
+                            Thể loại: {movieMetadataText(cinemaSelectedMovie.genres || cinemaSelectedMovie.category)}
+                          </Text>
+                        )}
+                        {cinemaSelectedMovie.country && (
+                          <Text numberOfLines={1} style={{ fontSize: 11, color: '#8E8E93', marginTop: 3 }}>
+                            Quốc gia: {movieMetadataText(cinemaSelectedMovie.country)}
+                          </Text>
+                        )}
+                        {(cinemaSelectedMovie.quality || cinemaSelectedMovie.language || cinemaSelectedMovie.episode_current) && (
+                          <Text numberOfLines={1} style={{ fontSize: 11, color: '#8E8E93', marginTop: 3 }}>
+                            {[
+                              movieMetadataText(cinemaSelectedMovie.quality),
+                              movieMetadataText(cinemaSelectedMovie.language),
+                              movieMetadataText(cinemaSelectedMovie.episode_current),
+                            ].filter(Boolean).join(' · ')}
+                          </Text>
+                        )}
                         {cinemaSelectedMovie.director && (
                           <Text numberOfLines={1} style={{ fontSize: 11, color: '#8E8E93', marginTop: 6 }}>
-                            Đạo diễn: {cinemaSelectedMovie.director}
+                            Đạo diễn: {movieMetadataText(cinemaSelectedMovie.director)}
                           </Text>
                         )}
                         {cinemaSelectedMovie.cast && (
                           <Text numberOfLines={2} style={{ fontSize: 11, color: '#8E8E93', marginTop: 2 }}>
-                            Diễn viên: {cinemaSelectedMovie.cast}
+                            Diễn viên: {movieMetadataText(cinemaSelectedMovie.cast)}
                           </Text>
                         )}
                       </View>
@@ -6366,6 +8399,7 @@ function CinemaApp() {
                         setIsPlayingDetailTrailer(false);
                         setCinemaShowDetail(false);
                         handleWatchDirectly({
+                          ...cinemaSelectedMovie,
                           title: `${cinemaSelectedMovie.name || cinemaSelectedMovie.title} - ${ep?.label || 'Tập 1'}`,
                           streamUrl: ep?.m3u8 || cinemaSelectedMovie.streamUrl || cinemaSelectedMovie.hlsUrl,
                           embedUrl: ep?.embed || cinemaSelectedMovie.embedUrl,
@@ -6420,17 +8454,30 @@ function CinemaApp() {
                   ) : null}
 
                   {/* EPISODES SELECTOR */}
+                  {(() => {
+                    const seenDetailKeys = new Set<string>();
+                    const uniqueDetailEpisodes = cinemaEpisodes
+                      .map((ep, eIdx) => ({ ep, eIdx }))
+                      .filter(({ ep }) => {
+                        const rawNum = ep.label.match(/\d+/)?.[0];
+                        const normKey = rawNum ? String(parseInt(rawNum, 10)) : ep.label.trim().toLowerCase();
+                        if (seenDetailKeys.has(normKey)) return false;
+                        seenDetailKeys.add(normKey);
+                        return true;
+                      });
+                    if (!cinemaIsLoadingDetail && uniqueDetailEpisodes.length <= 1) return null;
+                    return (
                   <View style={{ marginBottom: 14 }}>
                     <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
                       <Text style={{ fontSize: 13, fontWeight: '800', color: '#FFFFFF' }}>
-                        Danh Sách Tập ({cinemaEpisodes.length > 0 ? cinemaEpisodes.length : '1 Tập Full'}):
+                        Danh Sách Tập ({uniqueDetailEpisodes.length}):
                       </Text>
                       {cinemaIsLoadingDetail && <ActivityIndicator size="small" color="#E50914" />}
                     </View>
 
-                    {cinemaEpisodes.length > 0 ? (
+                    {uniqueDetailEpisodes.length > 1 ? (
                       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                        {cinemaEpisodes.map((ep, eIdx) => {
+                        {uniqueDetailEpisodes.map(({ ep, eIdx }) => {
                           const isSel = cinemaSelectedEpisode === eIdx;
                           return (
                             <TouchableOpacity
@@ -6453,29 +8500,13 @@ function CinemaApp() {
                           );
                         })}
                       </View>
-                    ) : (
-                      <View
-                        style={{
-                          padding: 12,
-                          borderRadius: 10,
-                          backgroundColor: '#1C1C24',
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: 8,
-                        }}
-                      >
-                        <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-                          <SvgCircle cx="12" cy="12" r="10" stroke="#34C759" strokeWidth="2" />
-                          <SvgPath d="M8 12L11 15L16 9" stroke="#34C759" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                        </Svg>
-                        <Text style={{ fontSize: 12, color: '#D1D5DB' }}>
-                          Bản chiếu rạp Full HD sẵn sàng phát trực tiếp
-                        </Text>
-                      </View>
-                    )}
+                    ) : null}
                   </View>
+                    );
+                  })()}
 
                   {/* CREATE ROOM BUTTON FOR THIS MOVIE */}
+                  {uniqueCinemaEpisodeCount > 1 && (
                   <TouchableOpacity
                     activeOpacity={0.8}
                     onPress={() => {
@@ -6503,6 +8534,7 @@ function CinemaApp() {
                       Tạo Phòng Xem Chung Cho Phim Này
                     </Text>
                   </TouchableOpacity>
+                  )}
                 </ScrollView>
               </View>
             </View>
@@ -6631,20 +8663,20 @@ function CinemaApp() {
             <View style={[StyleSheet.absoluteFill, { backgroundColor: isLight ? '#F2F2F7' : '#000000', zIndex: 100 }]}>
               <SafeAreaView style={{ flex: 1, backgroundColor: isLight ? '#F2F2F7' : '#000000' }}>
                 {/* Top Navigation Bar Trang Riêng */}
-                <View style={[styles.fullScreenNavBar, isLight && { backgroundColor: '#FFFFFF', borderBottomColor: '#E5E5EA' }]}>
+                <View style={[appStyles.fullScreenNavBar, isLight && { backgroundColor: '#FFFFFF', borderBottomColor: '#E5E5EA' }]}>
                   <TouchableOpacity
                     onPress={() => setShowScrapedCatalogModal(false)}
-                    style={styles.fullScreenNavBtn}
+                    style={appStyles.fullScreenNavBtn}
                     hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
                   >
                     <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
                       <SvgPath d="M15 19L8 12L15 5" stroke={appSettings.accentColor} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
                     </Svg>
-                    <Text style={[styles.fullScreenNavBtnText, { color: appSettings.accentColor }]}>Cào API</Text>
+                    <Text style={[appStyles.fullScreenNavBtnText, { color: appSettings.accentColor }]}>Cào API</Text>
                   </TouchableOpacity>
 
                   <View style={{ flex: 1, alignItems: 'center' }}>
-                    <Text style={[styles.fullScreenNavTitle, isLight && { color: '#000000' }]} numberOfLines={1}>
+                    <Text style={[appStyles.fullScreenNavTitle, isLight && { color: '#000000' }]} numberOfLines={1}>
                       Kho Phim Đã Cào
                     </Text>
                     <Text style={{ fontSize: 11, color: '#8E8E93', fontWeight: '600', marginTop: -2 }}>
@@ -8013,7 +10045,7 @@ function CinemaApp() {
               </Svg>
               <Text style={{ fontSize: 15.5, fontWeight: '900', color: isLight ? '#000000' : '#FFFFFF', letterSpacing: 0.4 }}>
                 {!isUserLoggedIn
-                  ? 'Cinema VIP ID'
+                  ? 'CineFree ID'
                   : profileSubSection === 'vip'
                     ? 'Gói Thành Viên'
                     : profileSubSection === 'theme'
@@ -8022,14 +10054,17 @@ function CinemaApp() {
                         ? 'Thông Tin Hồ Sơ'
                         : profileSubSection === 'history'
                           ? 'Lịch Sử Xem'
-                          : 'Hồ Sơ VIP'}
+                          : profileSubSection === 'security'
+                            ? 'Bảo Mật & Quyền Riêng Tư'
+                          : 'Hồ Sơ CineFree'}
               </Text>
             </View>
 
             {isUserLoggedIn ? (
               <TouchableOpacity
                 activeOpacity={0.8}
-                onPress={() => triggerToast('Đã lưu thông tin tài khoản!', 'Lưu Thành Công', 'success')}
+                onPress={handleSaveProfile}
+                disabled={profileSaveIsLoading}
                 style={{
                   flexDirection: 'row',
                   alignItems: 'center',
@@ -8037,13 +10072,18 @@ function CinemaApp() {
                   paddingHorizontal: 13,
                   paddingVertical: 7,
                   borderRadius: 18,
-                  backgroundColor: '#E50914',
+                  backgroundColor: '#0A84FF',
+                  opacity: profileSaveIsLoading ? 0.65 : 1,
                 }}
               >
-                <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
-                  <SvgPath d="M20 6L9 17L4 12" stroke="#FFFFFF" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" />
-                </Svg>
-                <Text style={{ fontSize: 12, fontWeight: '800', color: '#FFFFFF' }}>Lưu</Text>
+                {profileSaveIsLoading ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
+                    <SvgPath d="M20 6L9 17L4 12" stroke="#FFFFFF" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round" />
+                  </Svg>
+                )}
+                <Text style={{ fontSize: 12, fontWeight: '700', color: '#FFFFFF' }}>{profileSaveIsLoading ? 'Đang lưu' : 'Lưu hồ sơ'}</Text>
               </TouchableOpacity>
             ) : (
               <View style={{ width: 72 }} />
@@ -8052,49 +10092,45 @@ function CinemaApp() {
 
           <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 18, paddingBottom: 80 }} showsVerticalScrollIndicator={false}>
             {!isUserLoggedIn ? (
-              /* ── MÀN HÌNH ĐĂNG KÝ / ĐĂNG NHẬP CHUẨN NETFLIX ── */
+              /* ── MÀN HÌNH HỒ SƠ CINEFREE, PHONG CÁCH TỐI GIẢN ── */
               <View style={{ alignItems: 'center', paddingTop: 6 }}>
                 <View
                   style={{
-                    width: 66,
-                    height: 66,
-                    borderRadius: 20,
-                    backgroundColor: 'rgba(229, 9, 20, 0.14)',
-                    borderWidth: 1.5,
-                    borderColor: 'rgba(229, 9, 20, 0.6)',
+                    width: 60,
+                    height: 60,
+                    borderRadius: 18,
+                    backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E',
+                    borderWidth: 1,
+                    borderColor: isLight ? '#E5E5EA' : '#38383A',
                     justifyContent: 'center',
                     alignItems: 'center',
-                    marginBottom: 14,
-                    shadowColor: '#E50914',
-                    shadowOffset: { width: 0, height: 8 },
-                    shadowOpacity: 0.45,
-                    shadowRadius: 18,
+                    marginBottom: 18,
                   }}
                 >
                   <Svg width={32} height={32} viewBox="0 0 24 24" fill="none">
-                    <SvgPath d="M20 21V19C20 17.9 19.1 17 18 17H6C4.9 17 4 17.9 4 19V21" stroke="#E50914" strokeWidth="2" strokeLinecap="round" />
-                    <SvgCircle cx="12" cy="7" r="4" stroke="#E50914" strokeWidth="2" />
+                    <SvgPath d="M20 21V19C20 17.9 19.1 17 18 17H6C4.9 17 4 17.9 4 19V21" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" />
+                    <SvgCircle cx="12" cy="7" r="4" stroke="#0A84FF" strokeWidth="1.8" />
                   </Svg>
                 </View>
 
-                <Text style={{ fontSize: 23, fontWeight: '900', color: '#FFFFFF', textAlign: 'center', marginBottom: 6 }}>
-                  {authMode === 'register' ? 'Tạo Tài Khoản Cinema' : 'Đăng Nhập Tài Khoản'}
+                <Text style={{ fontSize: 28, fontWeight: '800', letterSpacing: -0.5, color: isLight ? '#1C1C1E' : '#FFFFFF', textAlign: 'center', marginBottom: 8 }}>
+                  {authMode === 'register' ? 'Tạo hồ sơ CineFree' : 'Đăng nhập'}
                 </Text>
-                <Text style={{ fontSize: 12.5, color: '#8E8E93', textAlign: 'center', maxWidth: 310, lineHeight: 18, marginBottom: 20 }}>
+                <Text style={{ fontSize: 14, color: '#8E8E93', textAlign: 'center', maxWidth: 320, lineHeight: 21, marginBottom: 24 }}>
                   {authMode === 'register'
-                    ? 'Đăng ký thành viên để mở khóa kho phim 4K HDR và đồng bộ lịch sử xem trên mọi thiết bị.'
-                    : 'Chào mừng trở lại! Đăng nhập để tiếp tục trải nghiệm rạp phim VIP của bạn.'}
+                    ? 'Lưu phim yêu thích, danh sách xem sau và hồ sơ ngay trên thiết bị này.'
+                    : 'Tiếp tục với hồ sơ CineFree trên thiết bị của bạn.'}
                 </Text>
 
                 {/* Form Container */}
                 <View
                   style={{
                     width: '100%',
-                    backgroundColor: '#111116',
-                    borderRadius: 20,
-                    padding: 18,
+                    backgroundColor: isLight ? '#FFFFFF' : '#111116',
+                    borderRadius: 24,
+                    padding: 20,
                     borderWidth: 1,
-                    borderColor: 'rgba(255, 255, 255, 0.08)',
+                    borderColor: isLight ? '#E5E5EA' : 'rgba(255, 255, 255, 0.08)',
                     marginBottom: 20,
                   }}
                 >
@@ -8102,42 +10138,40 @@ function CinemaApp() {
                   <View
                     style={{
                       flexDirection: 'row',
-                      backgroundColor: '#191921',
-                      borderRadius: 12,
+                      backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E',
+                      borderRadius: 14,
                       padding: 4,
-                      marginBottom: 18,
-                      borderWidth: 1,
-                      borderColor: 'rgba(255, 255, 255, 0.06)',
+                      marginBottom: 20,
                     }}
                   >
                     <TouchableOpacity
                       activeOpacity={0.8}
-                      onPress={() => setAuthMode('register')}
+                      onPress={() => switchAuthMode('register')}
                       style={{
                         flex: 1,
                         paddingVertical: 9,
                         borderRadius: 9,
-                        backgroundColor: authMode === 'register' ? '#E50914' : 'transparent',
+                        backgroundColor: authMode === 'register' ? (isLight ? '#FFFFFF' : '#3A3A3C') : 'transparent',
                         alignItems: 'center',
                       }}
                     >
-                      <Text style={{ fontSize: 12.5, fontWeight: authMode === 'register' ? '800' : '600', color: authMode === 'register' ? '#FFFFFF' : '#8E8E93' }}>
-                        Đăng Ký
+                      <Text style={{ fontSize: 13, fontWeight: authMode === 'register' ? '700' : '500', color: authMode === 'register' ? (isLight ? '#1C1C1E' : '#FFFFFF') : '#8E8E93' }}>
+                        Tạo hồ sơ
                       </Text>
                     </TouchableOpacity>
                     <TouchableOpacity
                       activeOpacity={0.8}
-                      onPress={() => setAuthMode('login')}
+                      onPress={() => switchAuthMode('login')}
                       style={{
                         flex: 1,
                         paddingVertical: 9,
                         borderRadius: 9,
-                        backgroundColor: authMode === 'login' ? '#E50914' : 'transparent',
+                        backgroundColor: authMode === 'login' ? (isLight ? '#FFFFFF' : '#3A3A3C') : 'transparent',
                         alignItems: 'center',
                       }}
                     >
-                      <Text style={{ fontSize: 12.5, fontWeight: authMode === 'login' ? '800' : '600', color: authMode === 'login' ? '#FFFFFF' : '#8E8E93' }}>
-                        Đăng Nhập
+                      <Text style={{ fontSize: 13, fontWeight: authMode === 'login' ? '700' : '500', color: authMode === 'login' ? (isLight ? '#1C1C1E' : '#FFFFFF') : '#8E8E93' }}>
+                        Đăng nhập
                       </Text>
                     </TouchableOpacity>
                   </View>
@@ -8145,16 +10179,16 @@ function CinemaApp() {
                   {/* Tên hiển thị */}
                   {authMode === 'register' && (
                     <View style={{ marginBottom: 14 }}>
-                      <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#9CA3AF', marginBottom: 6 }}>Tên hiển thị</Text>
+                      <Text style={{ fontSize: 12, fontWeight: '600', color: isLight ? '#636366' : '#A1A1A6', marginBottom: 7 }}>Tên hiển thị</Text>
                       <View
                         style={{
                           flexDirection: 'row',
                           alignItems: 'center',
-                          backgroundColor: '#1A1A23',
-                          borderRadius: 12,
+                          backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E',
+                          borderRadius: 13,
                           paddingHorizontal: 12,
                           borderWidth: 1,
-                          borderColor: 'rgba(255, 255, 255, 0.1)',
+                          borderColor: isLight ? '#E5E5EA' : '#38383A',
                           gap: 10,
                         }}
                       >
@@ -8165,8 +10199,10 @@ function CinemaApp() {
                         <TextInput
                           value={authNameInput}
                           onChangeText={setAuthNameInput}
-                          style={{ flex: 1, color: '#FFFFFF', fontSize: 13.5, paddingVertical: 11 }}
-                          placeholder="VD: Quang Tuấn VIP"
+                          maxLength={40}
+                          autoComplete="name"
+                          style={{ flex: 1, color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, paddingVertical: 13 }}
+                          placeholder="Tên của bạn"
                           placeholderTextColor="#636366"
                         />
                       </View>
@@ -8175,16 +10211,16 @@ function CinemaApp() {
 
                   {/* Email */}
                   <View style={{ marginBottom: 14 }}>
-                    <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#9CA3AF', marginBottom: 6 }}>Email</Text>
+                    <Text style={{ fontSize: 12, fontWeight: '600', color: isLight ? '#636366' : '#A1A1A6', marginBottom: 7 }}>Email</Text>
                     <View
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
-                        backgroundColor: '#1A1A23',
-                        borderRadius: 12,
+                        backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E',
+                        borderRadius: 13,
                         paddingHorizontal: 12,
                         borderWidth: 1,
-                        borderColor: 'rgba(255, 255, 255, 0.1)',
+                        borderColor: authEmailError ? '#FF453A' : (isLight ? '#E5E5EA' : '#38383A'),
                         gap: 10,
                       }}
                     >
@@ -8194,28 +10230,36 @@ function CinemaApp() {
                       </Svg>
                       <TextInput
                         value={authEmailInput}
-                        onChangeText={setAuthEmailInput}
+                        onChangeText={(value) => {
+                          setAuthEmailInput(value);
+                          if (authEmailError) setAuthEmailError('');
+                        }}
                         keyboardType="email-address"
                         autoCapitalize="none"
-                        style={{ flex: 1, color: '#FFFFFF', fontSize: 13.5, paddingVertical: 11 }}
-                        placeholder="email@example.com"
+                        autoCorrect={false}
+                        autoComplete="email"
+                        textContentType="emailAddress"
+                        returnKeyType="next"
+                        style={{ flex: 1, color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, paddingVertical: 13 }}
+                        placeholder="name@example.com"
                         placeholderTextColor="#636366"
                       />
                     </View>
+                    {!!authEmailError && <Text style={{ color: '#FF453A', fontSize: 12, marginTop: 6 }}>{authEmailError}</Text>}
                   </View>
 
                   {/* Mật khẩu */}
                   <View style={{ marginBottom: 16 }}>
-                    <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#9CA3AF', marginBottom: 6 }}>Mật khẩu (tối thiểu 6 ký tự)</Text>
+                    <Text style={{ fontSize: 12, fontWeight: '600', color: isLight ? '#636366' : '#A1A1A6', marginBottom: 7 }}>Mật khẩu</Text>
                     <View
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
-                        backgroundColor: '#1A1A23',
-                        borderRadius: 12,
+                        backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E',
+                        borderRadius: 13,
                         paddingHorizontal: 12,
                         borderWidth: 1,
-                        borderColor: 'rgba(255, 255, 255, 0.1)',
+                        borderColor: authPasswordError ? '#FF453A' : (isLight ? '#E5E5EA' : '#38383A'),
                         gap: 10,
                       }}
                     >
@@ -8225,10 +10269,19 @@ function CinemaApp() {
                       </Svg>
                       <TextInput
                         value={authPasswordInput}
-                        onChangeText={setAuthPasswordInput}
+                        onChangeText={(value) => {
+                          setAuthPasswordInput(value);
+                          if (authPasswordError) setAuthPasswordError('');
+                        }}
                         secureTextEntry={!showAuthPassword}
-                        style={{ flex: 1, color: '#FFFFFF', fontSize: 13.5, paddingVertical: 11 }}
-                        placeholder="Nhập mật khẩu..."
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        autoComplete={authMode === 'register' ? 'new-password' : 'current-password'}
+                        textContentType={authMode === 'register' ? 'newPassword' : 'password'}
+                        returnKeyType="done"
+                        onSubmitEditing={handleRegisterOrLogin}
+                        style={{ flex: 1, color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, paddingVertical: 13 }}
+                        placeholder="Ít nhất 6 ký tự"
                         placeholderTextColor="#636366"
                       />
                       <TouchableOpacity onPress={() => setShowAuthPassword(!showAuthPassword)} style={{ padding: 4 }}>
@@ -8244,110 +10297,99 @@ function CinemaApp() {
                         )}
                       </TouchableOpacity>
                     </View>
+                    {!!authPasswordError && <Text style={{ color: '#FF453A', fontSize: 12, marginTop: 6 }}>{authPasswordError}</Text>}
                   </View>
 
-                  {/* Chọn Gói Thành Viên */}
-                  {authMode === 'register' && (
-                    <View style={{ marginBottom: 18 }}>
-                      <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#9CA3AF', marginBottom: 8 }}>Chọn Gói Thành Viên</Text>
-                      <View style={{ flexDirection: 'row', gap: 10 }}>
-                        <TouchableOpacity
-                          activeOpacity={0.8}
-                          onPress={() => setAuthPlanTier('ultra_4k')}
-                          style={{
-                            flex: 1,
-                            padding: 12,
-                            borderRadius: 14,
-                            backgroundColor: authPlanTier === 'ultra_4k' ? 'rgba(229, 9, 20, 0.14)' : '#191921',
-                            borderWidth: 1.5,
-                            borderColor: authPlanTier === 'ultra_4k' ? '#E50914' : 'rgba(255, 255, 255, 0.08)',
-                          }}
-                        >
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-                            <Svg width={14} height={14} viewBox="0 0 24 24" fill={authPlanTier === 'ultra_4k' ? '#FFD700' : '#8E8E93'}>
-                              <SvgPath d="M2 19H22V21H2V19ZM2 5L7 10L12 4L17 10L22 5V17H2V5Z" />
-                            </Svg>
-                            <Text style={{ fontSize: 13, fontWeight: '900', color: '#FFFFFF' }}>VIP 4K Ultra</Text>
-                          </View>
-                          <Text style={{ fontSize: 10.5, color: '#30D158', fontWeight: '800' }}>Miễn phí trọn đời</Text>
-                        </TouchableOpacity>
-
-                        <TouchableOpacity
-                          activeOpacity={0.8}
-                          onPress={() => setAuthPlanTier('vip')}
-                          style={{
-                            flex: 1,
-                            padding: 12,
-                            borderRadius: 14,
-                            backgroundColor: authPlanTier === 'vip' ? 'rgba(229, 9, 20, 0.14)' : '#191921',
-                            borderWidth: 1.5,
-                            borderColor: authPlanTier === 'vip' ? '#E50914' : 'rgba(255, 255, 255, 0.08)',
-                          }}
-                        >
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-                            <Svg width={14} height={14} viewBox="0 0 24 24" fill="none">
-                              <SvgRect x="2" y="3" width="20" height="14" rx="2" stroke={authPlanTier === 'vip' ? '#E50914' : '#8E8E93'} strokeWidth="2" />
-                              <SvgLine x1="8" y1="21" x2="16" y2="21" stroke={authPlanTier === 'vip' ? '#E50914' : '#8E8E93'} strokeWidth="2" strokeLinecap="round" />
-                            </Svg>
-                            <Text style={{ fontSize: 13, fontWeight: '900', color: '#FFFFFF' }}>VIP Standard</Text>
-                          </View>
-                          <Text style={{ fontSize: 10.5, color: '#8E8E93', fontWeight: '600' }}>Full HD 1080p</Text>
-                        </TouchableOpacity>
-                      </View>
-                    </View>
-                  )}
+                  <View style={{ marginBottom: 16, padding: 12, borderRadius: 13, backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E' }}>
+                    <Text style={{ color: isLight ? '#636366' : '#A1A1A6', fontSize: 12, lineHeight: 18 }}>
+                      Hồ sơ và danh sách cá nhân được lưu trên thiết bị này. Phiên bản hiện tại chưa có máy chủ xác thực hoặc đồng bộ tài khoản.
+                    </Text>
+                  </View>
 
                   {/* Submit Button */}
                   <TouchableOpacity
                     activeOpacity={0.85}
                     onPress={handleRegisterOrLogin}
+                    disabled={authIsSubmitting || authIsLoading}
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'center',
                       gap: 8,
-                      backgroundColor: '#E50914',
+                      backgroundColor: '#0A84FF',
                       paddingVertical: 14,
-                      borderRadius: 12,
-                      shadowColor: '#E50914',
-                      shadowOffset: { width: 0, height: 6 },
-                      shadowOpacity: 0.45,
-                      shadowRadius: 12,
+                      borderRadius: 14,
+                      opacity: authIsSubmitting || authIsLoading ? 0.65 : 1,
                     }}
                   >
-                    <Text style={{ color: '#FFFFFF', fontSize: 14, fontWeight: '900', letterSpacing: 0.5 }}>
-                      {authMode === 'register' ? 'HOÀN TẤT ĐĂNG KÝ VIP' : 'ĐĂNG NHẬP VÀO RẠP'}
+                    {authIsSubmitting || authIsLoading ? (
+                      <ActivityIndicator size="small" color="#FFFFFF" />
+                    ) : null}
+                    <Text style={{ color: '#FFFFFF', fontSize: 15, fontWeight: '700' }}>
+                      {authIsSubmitting
+                        ? 'Đang lưu...'
+                        : authMode === 'register'
+                          ? 'Tạo hồ sơ'
+                          : 'Tiếp tục'}
                     </Text>
-                    <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-                      <SvgPath d="M5 12H19M12 5L19 12L12 19" stroke="#FFFFFF" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-                    </Svg>
+                    {!authIsSubmitting && !authIsLoading ? (
+                      <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                        <SvgPath d="M5 12H19M12 5L19 12L12 19" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                      </Svg>
+                    ) : null}
                   </TouchableOpacity>
+
+                  {authMode === 'login' && (
+                    <TouchableOpacity
+                      activeOpacity={0.85}
+                      onPress={() => { void handleFaceIdLogin(); }}
+                      style={{
+                        marginTop: 10,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 8,
+                        backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E',
+                        borderWidth: 1,
+                        borderColor: faceIdEnabled ? '#0A84FF' : (isLight ? '#E5E5EA' : '#38383A'),
+                        paddingVertical: 13,
+                        borderRadius: 14,
+                      }}
+                    >
+                      <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
+                        <SvgPath d="M7 3H5C3.9 3 3 3.9 3 5V7M17 3H19C20.1 3 21 3.9 21 5V7M7 21H5C3.9 21 3 20.1 3 19V17M17 21H19C20.1 21 21 20.1 21 19V17" stroke="#0A84FF" strokeWidth="2" strokeLinecap="round" />
+                        <SvgPath d="M9 9V10M15 9V10M12 9V13H11M9 15C10.5 16.5 13.5 16.5 15 15" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                      </Svg>
+                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 14, fontWeight: '700' }}>
+                        Đăng nhập bằng Face ID
+                      </Text>
+                    </TouchableOpacity>
+                  )}
                 </View>
 
                 {/* Đặc quyền thành viên (100% SVG) */}
-                <View style={{ width: '100%', backgroundColor: '#111116', borderRadius: 16, padding: 16, borderWidth: 1, borderColor: 'rgba(255, 255, 255, 0.06)', gap: 12 }}>
-                  <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#8E8E93', textTransform: 'uppercase', letterSpacing: 0.8 }}>
-                    Đặc quyền thành viên Cinema VIP
+                <View style={{ width: '100%', backgroundColor: isLight ? '#FFFFFF' : '#111116', borderRadius: 18, padding: 16, borderWidth: 1, borderColor: isLight ? '#E5E5EA' : 'rgba(255, 255, 255, 0.06)', gap: 12 }}>
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: isLight ? '#636366' : '#A1A1A6', letterSpacing: 0.2 }}>
+                    Trải nghiệm CineFree
                   </Text>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-                      <SvgPath d="M12 22C12 22 20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" stroke="#E50914" strokeWidth="2" strokeLinejoin="round" />
-                      <SvgPath d="M9 12L11 14L15 10" stroke="#E50914" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                      <SvgPath d="M19 21L12 16L5 21V5C5 3.9 5.9 3 7 3H17C18.1 3 19 3.9 19 5V21Z" stroke="#0A84FF" strokeWidth="2" strokeLinejoin="round" />
                     </Svg>
-                    <Text style={{ flex: 1, fontSize: 12, color: '#D1D5DB' }}>Xem không giới hạn toàn bộ phim chiếu rạp mới nhất.</Text>
+                    <Text style={{ flex: 1, fontSize: 13, color: isLight ? '#3A3A3C' : '#D1D1D6' }}>Lưu danh sách xem sau và phim yêu thích.</Text>
                   </View>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-                      <SvgPolygon points="11,5 6,9 2,9 2,15 6,15 11,19" stroke="#30D158" strokeWidth="2" strokeLinejoin="round" />
-                      <SvgPath d="M15.54 8.46A5 5 0 0115.54 15.54M19.07 4.93A10 10 0 0119.07 19.07" stroke="#30D158" strokeWidth="2" strokeLinecap="round" />
+                      <SvgPath d="M12 22C12 22 20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" stroke="#0A84FF" strokeWidth="2" strokeLinejoin="round" />
+                      <SvgPath d="M9 12L11 14L15 10" stroke="#0A84FF" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                     </Svg>
-                    <Text style={{ flex: 1, fontSize: 12, color: '#D1D5DB' }}>Âm thanh vòm Dolby Atmos & độ phân giải 4K HDR sắc nét.</Text>
+                    <Text style={{ flex: 1, fontSize: 13, color: isLight ? '#3A3A3C' : '#D1D1D6' }}>Bình luận phim và tham gia Watch Party.</Text>
                   </View>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
-                      <SvgPolygon points="12,2 15.09,8.26 22,9.27 17,14.14 18.18,21.02 12,17.77 5.82,21.02 7,14.14 2,9.27 8.91,8.26" stroke="#FFD700" strokeWidth="2" strokeLinejoin="round" />
+                      <SvgPath d="M12 22S2 16.5 2 9a5 5 0 019-3 5 5 0 019 3c0 7.5-8 13-8 13Z" stroke="#0A84FF" strokeWidth="2" strokeLinejoin="round" />
                     </Svg>
-                    <Text style={{ flex: 1, fontSize: 12, color: '#D1D5DB' }}>Theo dõi bảng xếp hạng thịnh hành & lưu lịch sử xem cá nhân.</Text>
+                    <Text style={{ flex: 1, fontSize: 13, color: isLight ? '#3A3A3C' : '#D1D1D6' }}>Hồ sơ và dữ liệu được lưu cục bộ trên thiết bị.</Text>
                   </View>
                 </View>
               </View>
@@ -8370,27 +10412,7 @@ function CinemaApp() {
                   }}
                 >
                   <View style={{ position: 'relative', marginBottom: 12 }}>
-                    <View
-                      style={{
-                        width: 84,
-                        height: 84,
-                        borderRadius: 28,
-                        backgroundColor: themePalette.accent,
-                        justifyContent: 'center',
-                        alignItems: 'center',
-                        borderWidth: 2.5,
-                        borderColor: 'rgba(255, 255, 255, 0.35)',
-                        shadowColor: themePalette.accent,
-                        shadowOffset: { width: 0, height: 8 },
-                        shadowOpacity: 0.5,
-                        shadowRadius: 16,
-                      }}
-                    >
-                      <Svg width={42} height={42} viewBox="0 0 24 24" fill="#FFFFFF">
-                        <SvgCircle cx="12" cy="8" r="4.2" fill="#FFFFFF" />
-                        <SvgPath d="M4 20.5C4 16.9 7.6 14.5 12 14.5C16.4 14.5 20 16.9 20 20.5C20 21.1 19.6 21.5 19 21.5H5C4.4 21.5 4 21.1 4 20.5Z" fill="#FFFFFF" />
-                      </Svg>
-                    </View>
+                    <ProfileAvatar value={userProfileAvatar} name={userProfileName} size={84} />
                     <View
                       style={{
                         position: 'absolute',
@@ -8416,7 +10438,7 @@ function CinemaApp() {
                     {userProfileName}
                   </Text>
                   <Text style={{ fontSize: 12.5, color: '#8E8E93', marginBottom: 12 }}>
-                    {userProfileUsername} • Đang hoạt động
+                    {userProfileUsername}
                   </Text>
 
                   <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -8440,6 +10462,10 @@ function CinemaApp() {
                         {userProfileVipTier}
                       </Text>
                     </View>
+                  </View>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 12 }}>
+                    <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: '#30D158' }} />
+                    <Text style={{ color: '#8E8E93', fontSize: 11 }}>Hồ sơ lưu trên thiết bị này</Text>
                   </View>
                 </View>
 
@@ -8483,6 +10509,43 @@ function CinemaApp() {
                   </TouchableOpacity>
                 </View>
 
+                <View style={{ flexDirection: 'row', gap: 10, marginBottom: 14 }}>
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    onPress={() => {
+                      setWatchRoomLobbyTab('create');
+                      setActiveMainTab('watchRoom');
+                    }}
+                    style={{ flex: 1, minHeight: 82, flexDirection: 'row', alignItems: 'center', gap: 10, padding: 13, backgroundColor: themePalette.card, borderRadius: 16, borderWidth: 1, borderColor: themePalette.border }}
+                  >
+                    <View style={{ width: 38, height: 38, borderRadius: 12, backgroundColor: 'rgba(10,132,255,0.14)', alignItems: 'center', justifyContent: 'center' }}>
+                      <Svg width={19} height={19} viewBox="0 0 24 24" fill="none">
+                        <SvgPath d="M15 10L20 7V17L15 14M4 6H15V18H4V6Z" stroke="#0A84FF" strokeWidth="1.8" strokeLinejoin="round" />
+                      </Svg>
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12.5, fontWeight: '700' }}>Xem cùng bạn</Text>
+                      <Text style={{ color: '#8E8E93', fontSize: 10.5, marginTop: 3 }}>Tạo Watch Party</Text>
+                    </View>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    onPress={() => setProfileSubSection('theme')}
+                    style={{ flex: 1, minHeight: 82, flexDirection: 'row', alignItems: 'center', gap: 10, padding: 13, backgroundColor: themePalette.card, borderRadius: 16, borderWidth: 1, borderColor: themePalette.border }}
+                  >
+                    <View style={{ width: 38, height: 38, borderRadius: 12, backgroundColor: 'rgba(10,132,255,0.14)', alignItems: 'center', justifyContent: 'center' }}>
+                      <Svg width={19} height={19} viewBox="0 0 24 24" fill="none">
+                        <SvgCircle cx="12" cy="12" r="4" stroke="#0A84FF" strokeWidth="1.8" />
+                        <SvgPath d="M12 2V5M12 19V22M4.93 4.93L7.05 7.05M16.95 16.95L19.07 19.07M2 12H5M19 12H22M4.93 19.07L7.05 16.95M16.95 7.05L19.07 4.93" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" />
+                      </Svg>
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12.5, fontWeight: '700' }}>Cá nhân hóa</Text>
+                      <Text style={{ color: '#8E8E93', fontSize: 10.5, marginTop: 3 }}>Giao diện & hiển thị</Text>
+                    </View>
+                  </TouchableOpacity>
+                </View>
+
                 {/* Menu Các Tab Nhỏ (Ấn vào mới mở chi tiết) */}
                 <View style={{ backgroundColor: themePalette.card, borderRadius: 20, paddingHorizontal: 16, paddingVertical: 6, borderWidth: 1, borderColor: themePalette.border, marginBottom: 16 }}>
                   {[
@@ -8506,6 +10569,11 @@ function CinemaApp() {
                       title: 'Lịch Sử Xem Gần Đây',
                       sub: `${userWatchHistory.length} phim đã xem`,
                     },
+                    {
+                      key: 'security',
+                      title: 'Bảo Mật & Quyền Riêng Tư',
+                      sub: 'Thiết bị, phiên đăng nhập, dữ liệu',
+                    },
                   ].map((tabItem, tIdx) => (
                     <TouchableOpacity
                       key={tabItem.key}
@@ -8516,7 +10584,7 @@ function CinemaApp() {
                         alignItems: 'center',
                         justifyContent: 'space-between',
                         paddingVertical: 14,
-                        borderBottomWidth: tIdx < 3 ? 1 : 0,
+                        borderBottomWidth: tIdx < 4 ? 1 : 0,
                         borderBottomColor: themePalette.border,
                       }}
                     >
@@ -8545,6 +10613,12 @@ function CinemaApp() {
                               <SvgPath d="M12 7V12L15.5 14" stroke={themePalette.accent} strokeWidth="2.4" strokeLinecap="round" />
                             </Svg>
                           )}
+                          {tabItem.key === 'security' && (
+                            <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
+                              <SvgPath d="M12 22S20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" stroke={themePalette.accent} strokeWidth="2" strokeLinejoin="round" />
+                              <SvgPath d="M9 12L11 14L15 10" stroke={themePalette.accent} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                            </Svg>
+                          )}
                         </View>
                         <View style={{ flex: 1 }}>
                           <Text style={{ fontSize: 14, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>{tabItem.title}</Text>
@@ -8556,6 +10630,19 @@ function CinemaApp() {
                       </Svg>
                     </TouchableOpacity>
                   ))}
+                </View>
+
+                <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 10, padding: 14, marginBottom: 14, borderRadius: 16, backgroundColor: isLight ? '#FFFFFF' : '#111116', borderWidth: 1, borderColor: themePalette.border }}>
+                  <Svg width={18} height={18} viewBox="0 0 24 24" fill="none">
+                    <SvgPath d="M12 22S20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" stroke="#0A84FF" strokeWidth="1.8" strokeLinejoin="round" />
+                    <SvgPath d="M12 8V12M12 16H12.01" stroke="#0A84FF" strokeWidth="2" strokeLinecap="round" />
+                  </Svg>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12.5, fontWeight: '700' }}>Quyền riêng tư</Text>
+                    <Text style={{ color: '#8E8E93', fontSize: 11.5, lineHeight: 17, marginTop: 4 }}>
+                      Hồ sơ, lịch sử và danh sách phim được lưu cục bộ trên thiết bị này; hiện chưa có đồng bộ đám mây.
+                    </Text>
+                  </View>
                 </View>
 
                 {/* Nút Đăng Xuất */}
@@ -8597,6 +10684,66 @@ function CinemaApp() {
                       <Text style={{ fontSize: 10, fontWeight: '900', color: '#F59E0B' }}>VIP ENGINE</Text>
                     </View>
                   </View>
+                  <Text style={{ color: '#8E8E93', fontSize: 11.5, lineHeight: 17, marginBottom: 8 }}>
+                    Mỗi kỳ VIP có thời hạn {VIP_SUBSCRIPTION_DAYS} ngày kể từ khi thanh toán được xác nhận. Thanh toán hiện chưa được tích hợp; trang này không tạo giao dịch hoặc kích hoạt gói.
+                  </Text>
+
+                  <View style={{ padding: 15, borderRadius: 18, backgroundColor: themePalette.card, borderWidth: 1, borderColor: hasPaidDiscoverEntitlement ? '#F59E0B' : themePalette.border, marginBottom: 12 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ color: '#8E8E93', fontSize: 10, fontWeight: '800', letterSpacing: 0.6 }}>GÓI ĐANG SỬ DỤNG</Text>
+                        <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, fontWeight: '900', marginTop: 4 }}>
+                          {hasPaidDiscoverEntitlement ? userProfileVipTier : FREE_PLAN_LABEL}
+                        </Text>
+                      </View>
+                      <View style={{ paddingHorizontal: 9, paddingVertical: 5, borderRadius: 12, backgroundColor: hasPaidDiscoverEntitlement ? 'rgba(48,209,88,0.14)' : (isLight ? '#F2F2F7' : 'rgba(255,255,255,0.08)') }}>
+                        <Text style={{ color: hasPaidDiscoverEntitlement ? '#30D158' : '#8E8E93', fontSize: 10, fontWeight: '900' }}>
+                          {hasPaidDiscoverEntitlement ? 'ĐANG HOẠT ĐỘNG' : 'MIỄN PHÍ'}
+                        </Text>
+                      </View>
+                    </View>
+                    {hasPaidDiscoverEntitlement && userProfileVipExpiresAt ? (
+                      <View style={{ marginTop: 10, paddingTop: 10, borderTopWidth: 1, borderTopColor: themePalette.border }}>
+                        <Text style={{ color: isLight ? '#3A3A3C' : '#D1D1D6', fontSize: 12 }}>
+                          Hết hạn: {new Date(userProfileVipExpiresAt).toLocaleDateString('vi-VN', { day: 'numeric', month: 'long', year: 'numeric' })}
+                        </Text>
+                        <Text style={{ color: '#8E8E93', fontSize: 11, marginTop: 3 }}>
+                          Còn {Math.max(1, Math.ceil((vipExpiryTimestamp - Date.now()) / 86_400_000))} ngày
+                        </Text>
+                      </View>
+                    ) : (
+                      <Text style={{ color: '#8E8E93', fontSize: 11, lineHeight: 16, marginTop: 8 }}>
+                        Khi thanh toán được kết nối, thời hạn gói và ngày hết hạn sẽ hiển thị tại đây.
+                      </Text>
+                    )}
+                  </View>
+
+                  <View style={{ padding: 15, borderRadius: 18, backgroundColor: themePalette.card, borderWidth: 1, borderColor: themePalette.border, marginBottom: 14 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+                      <Svg width={17} height={17} viewBox="0 0 24 24" fill="none">
+                        <SvgPath d="M3 5H21V19H3V5ZM3 10H21M7 15H11" stroke={themePalette.accent} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                      </Svg>
+                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 14, fontWeight: '900' }}>Lịch sử thanh toán</Text>
+                    </View>
+                    {vipPaymentHistory.length === 0 ? (
+                      <Text style={{ color: '#8E8E93', fontSize: 11.5, lineHeight: 17 }}>
+                        Chưa có giao dịch. Lịch sử sẽ được cập nhật sau khi thanh toán được tích hợp và giao dịch được xác nhận.
+                      </Text>
+                    ) : vipPaymentHistory.map((record) => (
+                      <View key={record.id} style={{ paddingVertical: 10, borderTopWidth: 1, borderTopColor: themePalette.border }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                          <Text numberOfLines={1} style={{ flex: 1, color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12, fontWeight: '800' }}>{record.plan}</Text>
+                          <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12, fontWeight: '800' }}>{record.amount.toLocaleString('vi-VN')}đ</Text>
+                        </View>
+                        <Text style={{ color: '#8E8E93', fontSize: 10.5, marginTop: 4 }}>
+                          {new Date(record.purchasedAt).toLocaleDateString('vi-VN')} · {record.status === 'completed' ? 'Đã thanh toán' : record.status === 'pending' ? 'Đang xử lý' : record.status === 'refunded' ? 'Đã hoàn tiền' : 'Thất bại'}
+                        </Text>
+                        <Text style={{ color: '#8E8E93', fontSize: 10.5, marginTop: 2 }}>
+                          Hết hạn: {new Date(record.expiresAt).toLocaleDateString('vi-VN')}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
 
                   {(() => {
                     const cardW = Math.min(Math.max(Dimensions.get('window').width - 68, 250), 305);
@@ -8605,39 +10752,37 @@ function CinemaApp() {
                         id: 'VIP Kim Cương 4K',
                         badge: 'PHỔ BIẾN NHẤT',
                         price: '149.000đ',
-                        oldPrice: '249.000đ',
-                        period: '/ tháng',
+                        period: `/ ${VIP_SUBSCRIPTION_DAYS} ngày`,
                         accent: '#F59E0B',
                         perks: [
-                          'Độ phân giải 4K Dolby Vision & Âm thanh Atmos',
-                          'Xem cùng lúc trên 4 thiết bị, không quảng cáo',
-                          'Tải phim Offline & ưu tiên server CDN tốc độ cao',
+                          'Phát đến 4K khi nguồn phim hỗ trợ',
+                          'Ảnh đại diện riêng từ thiết bị (tối đa 1 MB)',
+                          'Không giới hạn bài đăng Khám Phá',
                         ],
                       },
                       {
                         id: 'VIP Standard 1080p',
                         badge: 'TIẾT KIỆM',
                         price: '79.000đ',
-                        oldPrice: '129.000đ',
-                        period: '/ tháng',
+                        period: `/ ${VIP_SUBSCRIPTION_DAYS} ngày`,
                         accent: '#E50914',
                         perks: [
-                          'Chất lượng Full HD 1080p siêu nét',
-                          'Xem cùng lúc 2 thiết bị, không quảng cáo',
-                          'Hỗ trợ đồng bộ lịch sử xem đa thiết bị',
+                          'Phát đến Full HD 1080p khi nguồn phim hỗ trợ',
+                          'Ảnh đại diện riêng từ thiết bị (tối đa 1 MB)',
+                          'Không giới hạn bài đăng Khám Phá',
                         ],
                       },
                       {
-                        id: 'Gói Cơ Bản HD',
+                        id: FREE_PLAN_LABEL,
                         badge: 'MIỄN PHÍ',
                         price: '0đ',
                         oldPrice: '',
                         period: '/ mãi mãi',
                         accent: '#8E8E93',
                         perks: [
-                          'Xem kho phim HD 720p trên 1 thiết bị',
-                          'Truy cập bảng xếp hạng & tìm kiếm nhanh',
-                          'Lưu danh sách xem sau cá nhân',
+                          'Chọn avatar dựng sẵn miễn phí',
+                          `Tối đa ${FREE_DAILY_DISCOVER_POST_LIMIT} bài đăng Khám Phá mỗi ngày`,
+                          'Lưu hồ sơ và danh sách phim trên thiết bị',
                         ],
                       },
                     ];
@@ -8658,7 +10803,9 @@ function CinemaApp() {
                           contentContainerStyle={{ gap: 12, paddingVertical: 6, paddingRight: 16 }}
                         >
                           {vipPlans.map((plan) => {
-                            const isCurrent = userProfileVipTier === plan.id;
+                            const isCurrent = plan.id === FREE_PLAN_LABEL
+                              ? !hasPaidDiscoverEntitlement
+                              : hasPaidDiscoverEntitlement && userProfileVipTier === plan.id;
                             const isGold = plan.accent === '#F59E0B';
                             return (
                               <Animated.View
@@ -8723,8 +10870,13 @@ function CinemaApp() {
                                 <TouchableOpacity
                                   activeOpacity={0.85}
                                   onPress={() => {
-                                    setUserProfileVipTier(plan.id);
-                                    triggerToast(`Đã kích hoạt gói "${plan.id}" thành công!`, 'Nâng Cấp VIP', 'success');
+                                    triggerToast(
+                                      isCurrent
+                                        ? 'Đây là gói hiện tại trên hồ sơ của bạn.'
+                                        : 'Thanh toán gói thành viên chưa được tích hợp.',
+                                      isCurrent ? 'Gói Hiện Tại' : 'Thanh Toán Chưa Khả Dụng',
+                                      'info'
+                                    );
                                   }}
                                   style={{
                                     paddingVertical: 11,
@@ -8734,7 +10886,7 @@ function CinemaApp() {
                                   }}
                                 >
                                   <Text style={{ fontSize: 12, fontWeight: '900', color: isCurrent ? (isLight ? '#000000' : '#FFFFFF') : '#FFFFFF', letterSpacing: 0.4 }}>
-                                    {isCurrent ? 'ĐANG KÍCH HOẠT' : 'KÍCH HOẠT GÓI NGAY'}
+                                    {isCurrent ? 'GÓI HIỆN TẠI' : 'THANH TOÁN SẮP RA MẮT'}
                                   </Text>
                                 </TouchableOpacity>
                               </Animated.View>
@@ -8764,8 +10916,74 @@ function CinemaApp() {
 
                 {/* Theme Hệ Thống Theo Mùa (Chỉ hiện khi ấn tab Theme) */}
                 {profileSubSection === 'theme' && (
-                <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border, marginBottom: 14 }}>
-                  <Text style={{ fontSize: 12, fontWeight: '800', color: '#8E8E93', letterSpacing: 0.7, marginBottom: 12 }}>THEME HỆ THỐNG & HIỆU ỨNG</Text>
+                <View style={{ backgroundColor: isLight ? '#F2F2F7' : '#070709', borderRadius: 22, padding: 4, marginBottom: 14 }}>
+                  <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border, marginBottom: 12 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+                      <View style={{ width: 42, height: 42, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(10,132,255,0.13)' }}>
+                        <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
+                          <SvgCircle cx="12" cy="12" r="4" stroke="#0A84FF" strokeWidth="1.8" />
+                          <SvgPath d="M12 2V4M12 20V22M4.93 4.93L6.34 6.34M17.66 17.66L19.07 19.07M2 12H4M20 12H22M4.93 19.07L6.34 17.66M17.66 6.34L19.07 4.93" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" />
+                        </Svg>
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ fontSize: 16, fontWeight: '700', color: isLight ? '#1C1C1E' : '#FFFFFF' }}>Giao diện</Text>
+                        <Text style={{ fontSize: 12, color: '#8E8E93', marginTop: 3 }}>Chọn chế độ hiển thị như trên iPhone</Text>
+                      </View>
+                    </View>
+
+                    <View style={{ flexDirection: 'row', gap: 10 }}>
+                      {[
+                        { key: 'light', label: 'Sáng' },
+                        { key: 'dark', label: 'Tối' },
+                        { key: 'auto', label: 'Tự động' },
+                      ].map((mode) => {
+                        const selected = themeMode === mode.key;
+                        const previewBg = mode.key === 'light' ? '#FFFFFF' : '#1C1C1E';
+                        return (
+                          <TouchableOpacity
+                            key={mode.key}
+                            activeOpacity={0.8}
+                            onPress={() => {
+                              setThemeMode(mode.key as 'light' | 'dark' | 'auto');
+                              persistAppSettings({ themeMode: mode.key as 'light' | 'dark' | 'auto' });
+                            }}
+                            style={{
+                              flex: 1,
+                              alignItems: 'center',
+                              padding: 8,
+                              borderRadius: 14,
+                              backgroundColor: selected ? (isLight ? '#E5F1FF' : 'rgba(10,132,255,0.16)') : (isLight ? '#E5E5EA' : '#1C1C1E'),
+                              borderWidth: selected ? 1.5 : 1,
+                              borderColor: selected ? '#0A84FF' : (isLight ? '#D1D1D6' : '#38383A'),
+                            }}
+                          >
+                            <View style={{ height: 48, width: 54, borderRadius: 9, backgroundColor: previewBg, borderWidth: 1, borderColor: mode.key === 'light' ? '#D1D1D6' : '#48484A', padding: 6, justifyContent: 'space-between', marginBottom: 8 }}>
+                              <View style={{ width: 20, height: 4, borderRadius: 2, backgroundColor: '#0A84FF' }} />
+                              <View style={{ flexDirection: 'row', gap: 3 }}>
+                                <View style={{ width: 15, height: 15, borderRadius: 4, backgroundColor: mode.key === 'light' ? '#E5E5EA' : '#3A3A3C' }} />
+                                <View style={{ flex: 1, gap: 3, justifyContent: 'center' }}>
+                                  <View style={{ height: 3, borderRadius: 2, backgroundColor: mode.key === 'light' ? '#8E8E93' : '#8E8E93' }} />
+                                  <View style={{ width: '65%', height: 3, borderRadius: 2, backgroundColor: mode.key === 'light' ? '#D1D1D6' : '#48484A' }} />
+                                </View>
+                              </View>
+                            </View>
+                            <Text style={{ color: selected ? '#0A84FF' : (isLight ? '#3A3A3C' : '#D1D1D6'), fontSize: 12, fontWeight: selected ? '700' : '500' }}>
+                              {mode.label}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                    <Text style={{ fontSize: 11, color: '#8E8E93', marginTop: 10, lineHeight: 16 }}>
+                      {themeMode === 'auto'
+                        ? `Đang theo giao diện thiết bị${systemColorScheme ? ` (${systemColorScheme === 'dark' ? 'Tối' : 'Sáng'})` : ''}.`
+                        : `Đang dùng giao diện ${themeMode === 'dark' ? 'Tối' : 'Sáng'}.`}
+                    </Text>
+                  </View>
+
+                  <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border }}>
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: '#8E8E93', letterSpacing: 0.4, marginBottom: 4 }}>KHÔNG KHÍ THEO MÙA</Text>
+                  <Text style={{ fontSize: 11.5, color: '#8E8E93', lineHeight: 17, marginBottom: 12 }}>Chọn phong cách màu và hiệu ứng trang trí. Tùy chọn này độc lập với chế độ Sáng/Tối.</Text>
 
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 9, marginBottom: 14 }}>
                     {[
@@ -8791,14 +11009,14 @@ function CinemaApp() {
                             borderRadius: 15,
                             paddingVertical: 11,
                             paddingHorizontal: 6,
-                            backgroundColor: th.bg,
+                            backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E',
                             borderWidth: isSel ? 2 : 1,
-                            borderColor: isSel ? th.color : 'rgba(255,255,255,0.1)',
+                            borderColor: isSel ? '#0A84FF' : (isLight ? '#E5E5EA' : '#38383A'),
                             alignItems: 'center',
-                            shadowColor: isSel ? th.color : 'transparent',
+                            shadowColor: isSel ? '#0A84FF' : 'transparent',
                             shadowOffset: { width: 0, height: 4 },
-                            shadowOpacity: isSel ? 0.45 : 0,
-                            shadowRadius: 10,
+                            shadowOpacity: isSel ? 0.18 : 0,
+                            shadowRadius: 8,
                           }}
                         >
                           <Animated.View style={{ transform: [{ scale: isSel ? themePulseAnim : 1 }], marginBottom: 6 }}>
@@ -8842,42 +11060,20 @@ function CinemaApp() {
                               </Svg>
                             )}
                           </Animated.View>
-                          <Text style={{ fontSize: 11.5, fontWeight: '900', color: '#FFFFFF' }} numberOfLines={1}>{th.label}</Text>
-                          <Text style={{ fontSize: 9, color: th.color, fontWeight: '700', marginTop: 2 }} numberOfLines={1}>{th.sub}</Text>
+                          <Text style={{ fontSize: 11.5, fontWeight: '700', color: isLight ? '#1C1C1E' : '#FFFFFF' }} numberOfLines={1}>{th.label}</Text>
+                          <Text style={{ fontSize: 9, color: isSel ? '#0A84FF' : '#8E8E93', fontWeight: '600', marginTop: 2 }} numberOfLines={1}>{th.sub}</Text>
                         </TouchableOpacity>
                       );
                     })}
                   </View>
 
-                  <View style={{ flexDirection: 'row', backgroundColor: isLight ? '#F2F2F7' : '#181822', borderRadius: 12, padding: 4, gap: 4, marginBottom: 12 }}>
-                    {[
-                      { key: 'light', label: 'Sáng' },
-                      { key: 'dark', label: 'Tối' },
-                      { key: 'auto', label: 'Thiết bị' },
-                    ].map((tm) => {
-                      const active = themeMode === tm.key;
-                      return (
-                        <TouchableOpacity
-                          key={tm.key}
-                          onPress={() => {
-                            setThemeMode(tm.key as any);
-                            persistAppSettings({ themeMode: tm.key as any });
-                            triggerToast(`Đã chuyển giao diện: ${tm.label}`, 'Theme Hệ Thống', 'info');
-                          }}
-                          style={{
-                            flex: 1,
-                            paddingVertical: 8,
-                            borderRadius: 9,
-                            backgroundColor: active ? themePalette.accent : 'transparent',
-                            alignItems: 'center',
-                          }}
-                        >
-                          <Text style={{ fontSize: 12, fontWeight: active ? '800' : '600', color: active ? '#FFFFFF' : '#8E8E93' }}>
-                            {tm.label}
-                          </Text>
-                        </TouchableOpacity>
-                      );
-                    })}
+                  <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 9, paddingVertical: 10, borderTopWidth: 1, borderColor: isLight ? '#E5E5EA' : '#38383A' }}>
+                    <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                      <SvgPath d="M12 22S20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" stroke="#0A84FF" strokeWidth="1.8" strokeLinejoin="round" />
+                    </Svg>
+                    <Text style={{ flex: 1, color: '#8E8E93', fontSize: 11.5, lineHeight: 17 }}>
+                      Hiệu ứng trang trí theo mùa được áp dụng độc lập với chế độ Sáng/Tối.
+                    </Text>
                   </View>
 
                   <TouchableOpacity
@@ -8890,7 +11086,7 @@ function CinemaApp() {
                         <SvgCircle cx="12" cy="12" r="3" stroke="#E50914" strokeWidth="2.4" />
                         <SvgPath d="M12 2V5M12 19V22M4.93 4.93L7.05 7.05M16.95 16.95L19.07 19.07M2 12H5M19 12H22M4.93 19.07L7.05 16.95M16.95 7.05L19.07 4.93" stroke="#E50914" strokeWidth="2.2" strokeLinecap="round" />
                       </Svg>
-                      <Text style={{ fontSize: 13, color: isLight ? '#000000' : '#FFFFFF', fontWeight: '700' }}>Mở cài đặt hệ thống đầy đủ</Text>
+                      <Text style={{ fontSize: 13, color: isLight ? '#000000' : '#FFFFFF', fontWeight: '700' }}>Tùy chỉnh hiển thị & trợ năng</Text>
                     </View>
                     <Text style={{ fontSize: 12, color: '#E50914', fontWeight: '800' }}>Mở ›</Text>
                   </TouchableOpacity>
@@ -8904,9 +11100,10 @@ function CinemaApp() {
                       <Text style={{ fontSize: 12.5, color: isLight ? '#000000' : '#FFFFFF', fontWeight: '700' }}>Thiết bị hiện tại</Text>
                     </View>
                     <Text style={{ fontSize: 11.5, color: '#8E8E93', fontWeight: '700' }}>
-                      {Platform.OS === 'web' ? 'Web Browser' : Platform.OS === 'ios' ? 'iPhone / iOS' : 'Android'} • Đang online
+                      {currentDeviceDetails.modelName}{currentDeviceDetails.osVersion ? ` • ${currentDeviceDetails.platformName} ${currentDeviceDetails.osVersion}` : ''}
                     </Text>
                   </View>
+                </View>
                 </View>
                 )}
 
@@ -8914,6 +11111,86 @@ function CinemaApp() {
                 {profileSubSection === 'info' && (
                 <View style={{ backgroundColor: isLight ? '#FFFFFF' : '#111116', borderRadius: 18, padding: 16, borderWidth: 1, borderColor: isLight ? '#E5E5EA' : 'rgba(255, 255, 255, 0.06)', marginBottom: 14 }}>
                   <Text style={{ fontSize: 12, fontWeight: '800', color: '#8E8E93', letterSpacing: 0.7, marginBottom: 12 }}>THÔNG TIN HỒ SƠ</Text>
+
+                  <View style={{ marginBottom: 16 }}>
+                    <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#8E8E93', marginBottom: 9 }}>Ảnh đại diện</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+                      <ProfileAvatar value={userProfileAvatar} name={userProfileName} size={58} />
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 13, fontWeight: '800' }}>Cá nhân hóa hồ sơ</Text>
+                        <Text style={{ color: '#8E8E93', fontSize: 11, lineHeight: 16, marginTop: 3 }}>
+                          Chọn avatar có sẵn miễn phí hoặc tải ảnh riêng với gói VIP.
+                        </Text>
+                      </View>
+                    </View>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+                      {PRESET_PROFILE_AVATARS.map((avatar) => {
+                        const selected = userProfileAvatar === avatar.id;
+                        return (
+                          <TouchableOpacity
+                            key={avatar.id}
+                            activeOpacity={0.75}
+                            accessibilityLabel={`Chọn avatar ${avatar.emoji}`}
+                            accessibilityState={{ selected }}
+                            onPress={() => setUserProfileAvatar(avatar.id)}
+                            style={{
+                              width: 50,
+                              height: 50,
+                              borderRadius: 17,
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              borderWidth: selected ? 2 : 1,
+                              borderColor: selected ? themePalette.accent : themePalette.border,
+                              backgroundColor: avatar.backgroundColor,
+                            }}
+                          >
+                            <Text style={{ fontSize: 25 }}>{avatar.emoji}</Text>
+                            {selected && (
+                              <View style={{ position: 'absolute', right: -4, top: -4, width: 17, height: 17, borderRadius: 9, backgroundColor: themePalette.accent, alignItems: 'center', justifyContent: 'center' }}>
+                                <Svg width={10} height={10} viewBox="0 0 24 24" fill="none">
+                                  <SvgPath d="M5 12L10 17L20 7" stroke="#FFFFFF" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+                                </Svg>
+                              </View>
+                            )}
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                    <TouchableOpacity
+                      activeOpacity={0.8}
+                      disabled={profileAvatarIsLoading}
+                      onPress={() => { void handleChooseProfileAvatar(); }}
+                      style={{
+                        minHeight: 44,
+                        borderRadius: 13,
+                        backgroundColor: isLight ? '#F2F2F7' : '#1A1A23',
+                        borderWidth: 1,
+                        borderColor: isLight ? '#E5E5EA' : 'rgba(255,255,255,0.08)',
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 8,
+                        opacity: profileAvatarIsLoading ? 0.65 : 1,
+                      }}
+                    >
+                      {profileAvatarIsLoading ? (
+                        <ActivityIndicator size="small" color={themePalette.accent} />
+                      ) : (
+                        <Svg width={17} height={17} viewBox="0 0 24 24" fill="none">
+                          <SvgPath d="M4 16.5V19C4 20.1 4.9 21 6 21H18C19.1 21 20 20.1 20 19V16.5M12 16V3M7 8L12 3L17 8" stroke={themePalette.accent} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                        </Svg>
+                      )}
+                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12, fontWeight: '800' }}>
+                        {profileAvatarIsLoading ? 'Đang mở thư viện ảnh…' : hasPaidDiscoverEntitlement ? 'Tải ảnh từ thiết bị (tối đa 1 MB)' : 'Tải ảnh từ thiết bị · Cần gói VIP'}
+                      </Text>
+                      {!hasPaidDiscoverEntitlement && (
+                        <Svg width={14} height={14} viewBox="0 0 24 24" fill="none">
+                          <SvgRect x="4" y="10" width="16" height="11" rx="2" stroke="#FF9F0A" strokeWidth="1.8" />
+                          <SvgPath d="M8 10V7A4 4 0 0116 7V10" stroke="#FF9F0A" strokeWidth="1.8" strokeLinecap="round" />
+                        </Svg>
+                      )}
+                    </TouchableOpacity>
+                  </View>
 
                   <View style={{ marginBottom: 12 }}>
                     <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#8E8E93', marginBottom: 6 }}>Tên hiển thị</Text>
@@ -8925,6 +11202,7 @@ function CinemaApp() {
                       <TextInput
                         value={userProfileName}
                         onChangeText={setUserProfileName}
+                        maxLength={40}
                         style={{ flex: 1, paddingVertical: 10, color: isLight ? '#000000' : '#FFFFFF', fontSize: 13 }}
                         placeholder="Nhập tên hiển thị..."
                         placeholderTextColor="#636366"
@@ -8939,13 +11217,9 @@ function CinemaApp() {
                         <SvgRect x="2" y="4" width="20" height="16" rx="2.5" stroke="#8E8E93" strokeWidth="2.4" />
                         <SvgPath d="M22 6L12 13L2 6" stroke="#8E8E93" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
                       </Svg>
-                      <TextInput
-                        value={userProfileUsername}
-                        onChangeText={setUserProfileUsername}
-                        style={{ flex: 1, paddingVertical: 10, color: isLight ? '#000000' : '#FFFFFF', fontSize: 13 }}
-                        placeholder="email@example.com"
-                        placeholderTextColor="#636366"
-                      />
+                      <Text style={{ flex: 1, paddingVertical: 10, color: '#8E8E93', fontSize: 13 }}>
+                        {userProfileUsername}
+                      </Text>
                     </View>
                   </View>
 
@@ -8971,7 +11245,311 @@ function CinemaApp() {
                       placeholderTextColor="#636366"
                     />
                   </View>
+
+                  <View
+                    style={{
+                      marginTop: 16,
+                      padding: 14,
+                      borderRadius: 16,
+                      backgroundColor: isLight ? '#F2F2F7' : '#1A1A23',
+                      borderWidth: 1,
+                      borderColor: isLight ? '#E5E5EA' : 'rgba(255, 255, 255, 0.08)',
+                    }}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+                      <View style={{ width: 34, height: 34, borderRadius: 12, backgroundColor: 'rgba(10,132,255,0.14)', alignItems: 'center', justifyContent: 'center' }}>
+                        <Svg width={19} height={19} viewBox="0 0 24 24" fill="none">
+                          <SvgPath d="M12 22S20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" stroke="#0A84FF" strokeWidth="1.8" strokeLinejoin="round" />
+                          <SvgPath d="M9 12L11 14L15.5 9.5" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                        </Svg>
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 14, fontWeight: '800' }}>Xác minh tài khoản</Text>
+                        <Text style={{ color: accountVerificationStatus === 'verified' ? '#30D158' : accountVerificationStatus === 'pending' ? '#FF9F0A' : '#8E8E93', fontSize: 11, marginTop: 2 }}>
+                          {accountVerificationStatus === 'verified' ? 'Đã xác minh' : accountVerificationStatus === 'pending' ? 'Đang chờ admin duyệt' : 'Chưa xác minh'}
+                        </Text>
+                      </View>
+                    </View>
+                    <Text style={{ color: isLight ? '#636366' : '#A1A1A6', fontSize: 12, lineHeight: 18, marginBottom: 12 }}>
+                      {accountVerificationStatus === 'pending'
+                        ? 'Yêu cầu đã được ghi nhận trên thiết bị này. Trạng thái admin duyệt sẽ được cập nhật khi hệ thống quản trị được kết nối.'
+                        : accountVerificationStatus === 'verified'
+                          ? 'Tài khoản của bạn đã được quản trị viên xác minh.'
+                          : 'Nhấn xác minh để ghi nhận yêu cầu cấp tích xanh. Quản trị viên sẽ xét duyệt khi hệ thống quản trị được kết nối.'}
+                    </Text>
+                    <TouchableOpacity
+                      activeOpacity={0.8}
+                      onPress={handleRequestAccountVerification}
+                      disabled={accountVerificationStatus !== 'not_requested'}
+                      style={{ minHeight: 42, borderRadius: 12, backgroundColor: accountVerificationStatus === 'not_requested' ? '#0A84FF' : (isLight ? '#E5E5EA' : '#2C2C2E'), flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 12 }}
+                    >
+                      <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+                        <SvgPath d="M12 22S20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" stroke={accountVerificationStatus === 'verified' ? '#30D158' : accountVerificationStatus === 'pending' ? '#FF9F0A' : '#FFFFFF'} strokeWidth="1.8" strokeLinejoin="round" />
+                        <SvgPath d="M8.5 12.5L10.8 14.8L15.5 10.1" stroke={accountVerificationStatus === 'verified' ? '#30D158' : accountVerificationStatus === 'pending' ? '#FF9F0A' : '#FFFFFF'} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                      </Svg>
+                      <Text style={{ color: accountVerificationStatus === 'not_requested' ? '#FFFFFF' : (isLight ? '#636366' : '#D1D1D6'), fontSize: 12.5, fontWeight: '800' }}>
+                        {accountVerificationStatus === 'verified' ? 'Đã xác minh' : accountVerificationStatus === 'pending' ? 'Đang chờ duyệt' : 'Xác minh'}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
                 </View>
+                )}
+
+                {profileSubSection === 'security' && (
+                  <View style={{ gap: 12, marginBottom: 16 }}>
+                    <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border, marginBottom: 14 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flex: 1 }}>
+                          <View style={{ width: 40, height: 40, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(10,132,255,0.14)' }}>
+                            <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+                              <SvgPath d="M7 3H5C3.9 3 3 3.9 3 5V7M17 3H19C20.1 3 21 3.9 21 5V7M7 21H5C3.9 21 3 20.1 3 19V17M17 21H19C20.1 21 21 20.1 21 19V17" stroke="#0A84FF" strokeWidth="2" strokeLinecap="round" />
+                              <SvgPath d="M9 9V10M15 9V10M12 9V13H11M9 15C10.5 16.5 13.5 16.5 15 15" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                            </Svg>
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Đăng nhập bằng Face ID</Text>
+                            <Text style={{ color: '#8E8E93', fontSize: 11.5, marginTop: 2 }}>Mở khóa nhanh tài khoản bằng sinh trắc học</Text>
+                          </View>
+                        </View>
+                        <Switch
+                          value={faceIdEnabled}
+                          onValueChange={(val) => { void toggleFaceIdSetting(val); }}
+                          trackColor={{ false: '#3A3A3C', true: '#0A84FF' }}
+                          thumbColor="#FFFFFF"
+                        />
+                      </View>
+                    </View>
+
+                    <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+                        <View style={{ width: 44, height: 44, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(10,132,255,0.14)' }}>
+                          <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
+                            <SvgPath d="M12 22S20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" stroke="#0A84FF" strokeWidth="1.8" strokeLinejoin="round" />
+                            <SvgPath d="M9 12L11 14L15 10" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                          </Svg>
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 16, fontWeight: '700' }}>Bảo mật tài khoản</Text>
+                          <Text style={{ color: '#8E8E93', fontSize: 12, marginTop: 3 }}>Quản lý phiên CineFree trên thiết bị này</Text>
+                        </View>
+                      </View>
+                      <View style={{ padding: 12, borderRadius: 14, backgroundColor: isLight ? '#FFF7E5' : 'rgba(255,159,10,0.12)', flexDirection: 'row', alignItems: 'flex-start', gap: 9 }}>
+                        <Svg width={17} height={17} viewBox="0 0 24 24" fill="none">
+                          <SvgCircle cx="12" cy="12" r="9.5" stroke="#FF9F0A" strokeWidth="1.8" />
+                          <SvgPath d="M12 7V12M12 16H12.01" stroke="#FF9F0A" strokeWidth="2" strokeLinecap="round" />
+                        </Svg>
+                        <Text style={{ flex: 1, color: isLight ? '#7A4B00' : '#FFD60A', fontSize: 11.5, lineHeight: 17 }}>
+                          CineFree hiện lưu hồ sơ và phiên đăng nhập cục bộ. Chưa có máy chủ xác thực, vì vậy chưa thể xem hoặc thu hồi phiên trên thiết bị khác.
+                        </Text>
+                      </View>
+                    </View>
+
+                    <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border, marginBottom: 14 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flex: 1 }}>
+                          <View style={{ width: 40, height: 40, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(10,132,255,0.14)' }}>
+                            <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+                              <SvgPath d="M7 3H5C3.9 3 3 3.9 3 5V7M17 3H19C20.1 3 21 3.9 21 5V7M7 21H5C3.9 21 3 20.1 3 19V17M17 21H19C20.1 21 21 20.1 21 19V17" stroke="#0A84FF" strokeWidth="2" strokeLinecap="round" />
+                              <SvgPath d="M9 9V10M15 9V10M12 9V13H11M9 15C10.5 16.5 13.5 16.5 15 15" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                            </Svg>
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Đăng nhập bằng Face ID</Text>
+                            <Text style={{ color: '#8E8E93', fontSize: 11.5, marginTop: 2 }}>Mở khóa nhanh tài khoản bằng sinh trắc học</Text>
+                          </View>
+                        </View>
+                        <Switch
+                          value={faceIdEnabled}
+                          onValueChange={(val) => { void toggleFaceIdSetting(val); }}
+                          trackColor={{ false: '#3A3A3C', true: '#0A84FF' }}
+                          thumbColor="#FFFFFF"
+                        />
+                      </View>
+                    </View>
+
+                    <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+                        <View>
+                          <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Thiết bị đang đăng nhập</Text>
+                          <Text style={{ color: '#8E8E93', fontSize: 11.5, marginTop: 3 }}>Kiểm tra lần cuối: {deviceInfoCheckedAt}</Text>
+                        </View>
+                        <TouchableOpacity
+                          onPress={refreshCurrentDeviceDetails}
+                          accessibilityRole="button"
+                          accessibilityLabel="Làm mới thông tin thiết bị"
+                          style={{ width: 36, height: 36, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: isLight ? '#F2F2F7' : '#2C2C2E' }}
+                        >
+                          <Svg width={17} height={17} viewBox="0 0 24 24" fill="none">
+                            <SvgPath d="M20 7V3M20 7H16M4 17V21M4 17H8M5.6 9A7 7 0 0118 6L20 7M4 17L6 18A7 7 0 0018.4 15" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                          </Svg>
+                        </TouchableOpacity>
+                      </View>
+
+                      <View style={{ padding: 13, borderRadius: 15, backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E', borderWidth: 1, borderColor: isLight ? '#E5E5EA' : '#38383A' }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 11 }}>
+                          <View style={{ width: 40, height: 40, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(10,132,255,0.14)' }}>
+                            <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+                              <SvgRect x="5" y="2" width="14" height="20" rx="2.5" stroke="#0A84FF" strokeWidth="1.8" />
+                              <SvgLine x1="10" y1="18" x2="14" y2="18" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" />
+                            </Svg>
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 14, fontWeight: '700' }} numberOfLines={2}>{currentDeviceDetails.modelName}</Text>
+                            <Text style={{ color: '#30D158', fontSize: 11.5, marginTop: 3 }}>Thiết bị hiện tại • Đang hoạt động</Text>
+                          </View>
+                        </View>
+                        <View style={{ height: 1, backgroundColor: isLight ? '#E5E5EA' : '#38383A', marginVertical: 12 }} />
+                        {[
+                          { label: 'Hệ điều hành', value: `${currentDeviceDetails.platformName}${currentDeviceDetails.osVersion ? ` ${currentDeviceDetails.osVersion}` : ''}` },
+                          ...(currentDeviceDetails.manufacturer ? [{ label: 'Nhà sản xuất', value: currentDeviceDetails.manufacturer }] : []),
+                          ...(currentDeviceDetails.modelId ? [{ label: 'Mã model', value: currentDeviceDetails.modelId }] : []),
+                          { label: 'Loại chạy', value: Platform.OS === 'web' ? 'Trình duyệt web' : Device.isDevice ? 'Thiết bị thật' : 'Trình mô phỏng' },
+                        ].map((row) => (
+                          <View key={row.label} style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 12, paddingVertical: 5 }}>
+                            <Text style={{ color: '#8E8E93', fontSize: 12 }}>{row.label}</Text>
+                            <Text selectable style={{ flex: 1, textAlign: 'right', color: isLight ? '#3A3A3C' : '#D1D1D6', fontSize: 12, fontWeight: '600' }}>{row.value}</Text>
+                          </View>
+                        ))}
+                      </View>
+                      <Text style={{ color: '#8E8E93', fontSize: 11, lineHeight: 16, marginTop: 10 }}>
+                        Trên iPhone/iPad, app đọc tên model và mã máy từ hệ điều hành. Trình duyệt web không cho phép xác định chính xác model điện thoại.
+                      </Text>
+                    </View>
+
+                    <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border, marginBottom: 14 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flex: 1 }}>
+                          <View style={{ width: 40, height: 40, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(10,132,255,0.14)' }}>
+                            <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+                              <SvgPath d="M7 3H5C3.9 3 3 3.9 3 5V7M17 3H19C20.1 3 21 3.9 21 5V7M7 21H5C3.9 21 3 20.1 3 19V17M17 21H19C20.1 21 21 20.1 21 19V17" stroke="#0A84FF" strokeWidth="2" strokeLinecap="round" />
+                              <SvgPath d="M9 9V10M15 9V10M12 9V13H11M9 15C10.5 16.5 13.5 16.5 15 15" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                            </Svg>
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Đăng nhập bằng Face ID</Text>
+                            <Text style={{ color: '#8E8E93', fontSize: 11.5, marginTop: 2 }}>Mở khóa nhanh tài khoản bằng sinh trắc học</Text>
+                          </View>
+                        </View>
+                        <Switch
+                          value={faceIdEnabled}
+                          onValueChange={(val) => { void toggleFaceIdSetting(val); }}
+                          trackColor={{ false: '#3A3A3C', true: '#0A84FF' }}
+                          thumbColor="#FFFFFF"
+                        />
+                      </View>
+                    </View>
+
+                    <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border }}>
+                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, fontWeight: '700', marginBottom: 4 }}>Mật khẩu</Text>
+                      <Text style={{ color: '#8E8E93', fontSize: 12, lineHeight: 18, marginBottom: 12 }}>
+                        Đổi mật khẩu sẽ khả dụng khi CineFree có hệ thống tài khoản an toàn.
+                      </Text>
+                      <TouchableOpacity
+                        disabled
+                        accessibilityState={{ disabled: true }}
+                        style={{ paddingVertical: 12, borderRadius: 13, backgroundColor: isLight ? '#F2F2F7' : '#2C2C2E', alignItems: 'center', borderWidth: 1, borderColor: isLight ? '#E5E5EA' : '#38383A' }}
+                      >
+                        <Text style={{ color: '#8E8E93', fontSize: 13, fontWeight: '700' }}>Đổi mật khẩu · Sắp ra mắt</Text>
+                      </TouchableOpacity>
+                    </View>
+
+                    <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border, marginBottom: 14 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flex: 1 }}>
+                          <View style={{ width: 40, height: 40, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(10,132,255,0.14)' }}>
+                            <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+                              <SvgPath d="M7 3H5C3.9 3 3 3.9 3 5V7M17 3H19C20.1 3 21 3.9 21 5V7M7 21H5C3.9 21 3 20.1 3 19V17M17 21H19C20.1 21 21 20.1 21 19V17" stroke="#0A84FF" strokeWidth="2" strokeLinecap="round" />
+                              <SvgPath d="M9 9V10M15 9V10M12 9V13H11M9 15C10.5 16.5 13.5 16.5 15 15" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                            </Svg>
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Đăng nhập bằng Face ID</Text>
+                            <Text style={{ color: '#8E8E93', fontSize: 11.5, marginTop: 2 }}>Mở khóa nhanh tài khoản bằng sinh trắc học</Text>
+                          </View>
+                        </View>
+                        <Switch
+                          value={faceIdEnabled}
+                          onValueChange={(val) => { void toggleFaceIdSetting(val); }}
+                          trackColor={{ false: '#3A3A3C', true: '#0A84FF' }}
+                          thumbColor="#FFFFFF"
+                        />
+                      </View>
+                    </View>
+
+                    <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border }}>
+                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, fontWeight: '700', marginBottom: 5 }}>Đăng xuất thiết bị</Text>
+                      <Text style={{ color: '#8E8E93', fontSize: 12, lineHeight: 18, marginBottom: 12 }}>
+                        Vì chưa có máy chủ quản lý phiên, CineFree chỉ có thể đăng xuất hồ sơ cục bộ trên thiết bị này. Không thể kết thúc phiên ở thiết bị khác.
+                      </Text>
+                      <TouchableOpacity
+                        onPress={() => setShowLogoutAllDevicesConfirm(true)}
+                        style={{ paddingVertical: 12, borderRadius: 13, backgroundColor: isLight ? '#FFF0EF' : 'rgba(255,69,58,0.12)', alignItems: 'center', borderWidth: 1, borderColor: 'rgba(255,69,58,0.25)' }}
+                      >
+                        <Text style={{ color: '#FF453A', fontSize: 13, fontWeight: '700' }}>Đăng xuất tất cả thiết bị</Text>
+                      </TouchableOpacity>
+                      {showLogoutAllDevicesConfirm && (
+                        <View style={{ marginTop: 12, padding: 13, borderRadius: 14, backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E', borderWidth: 1, borderColor: isLight ? '#E5E5EA' : '#38383A' }}>
+                          <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 13, fontWeight: '700' }}>Chỉ phiên trên thiết bị này có thể được kết thúc</Text>
+                          <Text style={{ color: '#8E8E93', fontSize: 11.5, lineHeight: 17, marginTop: 5, marginBottom: 12 }}>
+                            Các thiết bị khác sẽ không bị đăng xuất. Bạn vẫn muốn xóa hồ sơ CineFree khỏi thiết bị hiện tại?
+                          </Text>
+                          <View style={{ flexDirection: 'row', gap: 8 }}>
+                            <TouchableOpacity onPress={() => setShowLogoutAllDevicesConfirm(false)} style={{ flex: 1, paddingVertical: 10, borderRadius: 11, backgroundColor: isLight ? '#FFFFFF' : '#2C2C2E', alignItems: 'center' }}>
+                              <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12, fontWeight: '600' }}>Hủy</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              onPress={() => {
+                                setShowLogoutAllDevicesConfirm(false);
+                                void handleLogout();
+                              }}
+                              style={{ flex: 1, paddingVertical: 10, borderRadius: 11, backgroundColor: '#FF453A', alignItems: 'center' }}
+                            >
+                              <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '700' }}>Đăng xuất tại đây</Text>
+                            </TouchableOpacity>
+                          </View>
+                        </View>
+                      )}
+                    </View>
+
+                    <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border, marginBottom: 14 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flex: 1 }}>
+                          <View style={{ width: 40, height: 40, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(10,132,255,0.14)' }}>
+                            <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+                              <SvgPath d="M7 3H5C3.9 3 3 3.9 3 5V7M17 3H19C20.1 3 21 3.9 21 5V7M7 21H5C3.9 21 3 20.1 3 19V17M17 21H19C20.1 21 21 20.1 21 19V17" stroke="#0A84FF" strokeWidth="2" strokeLinecap="round" />
+                              <SvgPath d="M9 9V10M15 9V10M12 9V13H11M9 15C10.5 16.5 13.5 16.5 15 15" stroke="#0A84FF" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                            </Svg>
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, fontWeight: '700' }}>Đăng nhập bằng Face ID</Text>
+                            <Text style={{ color: '#8E8E93', fontSize: 11.5, marginTop: 2 }}>Mở khóa nhanh tài khoản bằng sinh trắc học</Text>
+                          </View>
+                        </View>
+                        <Switch
+                          value={faceIdEnabled}
+                          onValueChange={(val) => { void toggleFaceIdSetting(val); }}
+                          trackColor={{ false: '#3A3A3C', true: '#0A84FF' }}
+                          thumbColor="#FFFFFF"
+                        />
+                      </View>
+                    </View>
+
+                    <View style={{ backgroundColor: themePalette.card, borderRadius: 20, padding: 16, borderWidth: 1, borderColor: themePalette.border }}>
+                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 15, fontWeight: '700', marginBottom: 6 }}>Quyền riêng tư</Text>
+                      {[
+                        'Hồ sơ, lịch sử xem và danh sách phim được lưu trong bộ nhớ của ứng dụng trên thiết bị này.',
+                        'Mật khẩu không được lưu. Tuy nhiên, đăng nhập hiện chưa xác minh tài khoản với máy chủ.',
+                        'Gỡ ứng dụng hoặc xóa dữ liệu ứng dụng có thể xóa hồ sơ và danh sách cục bộ.',
+                      ].map((item, index) => (
+                        <View key={item} style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 9, paddingVertical: 8, borderTopWidth: index === 0 ? 0 : 1, borderColor: isLight ? '#E5E5EA' : '#38383A' }}>
+                          <Svg width={15} height={15} viewBox="0 0 24 24" fill="none" style={{ marginTop: 1 }}>
+                            <SvgPath d="M20 6L9 17L4 12" stroke="#30D158" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                          </Svg>
+                          <Text style={{ flex: 1, color: isLight ? '#3A3A3C' : '#D1D1D6', fontSize: 12, lineHeight: 18 }}>{item}</Text>
+                        </View>
+                      ))}
+                    </View>
+                  </View>
                 )}
 
                 {/* Lịch Sử Xem Gần Đây (Chỉ hiện khi ấn tab Lịch Sử) */}
@@ -9076,7 +11654,7 @@ function CinemaApp() {
             </View>
           </View>
 
-          {/* 0. Màn Hình Sáng / Tối & Xác Định Thiết Bị (Chuẩn Apple LockX) */}
+          {/* 0. Màn Hình Sáng / Tối & Xác Định Thiết Bị */}
           <View style={{ backgroundColor: themePalette.card, borderRadius: 18, padding: 16, borderWidth: 1, borderColor: themePalette.border, marginBottom: 14 }}>
             <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#8E8E93', letterSpacing: 0.7, marginBottom: 14 }}>GIAO DIỆN SÁNG / TỐI & THIẾT BỊ</Text>
 
@@ -9295,7 +11873,7 @@ function CinemaApp() {
             </TouchableOpacity>
           </View>
 
-          {/* 0b. Cỡ Chữ, Chữ In Đậm/Nhạt & Ngôn Ngữ (Bê từ LockX) */}
+          {/* 0b. Cỡ Chữ, Chữ In Đậm/Nhạt & Ngôn Ngữ */}
           <View style={{ backgroundColor: isLight ? '#FFFFFF' : '#111116', borderRadius: 18, padding: 16, borderWidth: 1, borderColor: isLight ? '#E5E5EA' : 'rgba(255, 255, 255, 0.06)', marginBottom: 14 }}>
             <Text style={{ fontSize: 11.5 * fontMult, fontWeight: '800', color: '#8E8E93', letterSpacing: 0.7, marginBottom: 12 }}>
               {appLanguage === 'en' ? 'DISPLAY, FONT & LANGUAGE' : 'HIỂN THỊ, CỠ CHỮ & NGÔN NGỮ'}
@@ -9682,7 +12260,7 @@ function CinemaApp() {
                   <SvgPath d="M23 4V10H17M1 20V14H7" stroke="#E50914" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                   <SvgPath d="M3.51 9A9 9 0 0118.36 5.64L23 10M1 14L5.64 18.36A9 9 0 0020.49 15" stroke="#E50914" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                 </Svg>
-                <Text style={{ fontSize: 13, fontWeight: '700', color: isLight ? '#000000' : '#FFFFFF' }}>Cập nhật phim chiếu rạp mới</Text>
+                <Text style={{ fontSize: 13, fontWeight: '700', color: isLight ? '#000000' : '#FFFFFF' }}>Đồng bộ catalog từ backend CineFree</Text>
               </View>
               <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#E50914' }}>{isRefreshingCatalog ? 'Đang tải...' : 'Cập nhật ›'}</Text>
             </TouchableOpacity>
@@ -9738,9 +12316,9 @@ function CinemaApp() {
                 <Svg width={17} height={17} viewBox="0 0 24 24" fill="none">
                   <SvgPath d="M21 15V19C21 20.1 20.1 21 19 21H5C3.9 21 3 20.1 3 19V15M7 10L12 15M12 15L17 10M12 15V3" stroke="#E50914" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
                 </Svg>
-                <Text style={{ fontSize: 13, fontWeight: '700', color: isLight ? '#000000' : '#FFFFFF' }}>Xuất dữ liệu phim đã cào (JSON)</Text>
+                <Text style={{ fontSize: 13, fontWeight: '700', color: isLight ? '#000000' : '#FFFFFF' }}>Xuất catalog phim để nhập backend (JSON)</Text>
               </View>
-              <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#E50914' }}>{newlyScrapedMovies.length} phim ›</Text>
+              <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#E50914' }}>{allCatalogMovies.length} phim ›</Text>
             </TouchableOpacity>
 
             <TouchableOpacity
@@ -9765,7 +12343,7 @@ function CinemaApp() {
               activeOpacity={0.75}
               onPress={() => {
                 setNewlyScrapedMovies([]);
-                AsyncStorage.removeItem('lockx_custom_scraped_movies').catch(() => {});
+                AsyncStorage.removeItem('cinefree_custom_scraped_movies').catch(() => {});
                 triggerToast('Đã xóa bộ nhớ tạm phim đã cào!', 'Dọn Bộ Nhớ', 'info');
               }}
               style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 11 }}
@@ -9787,7 +12365,7 @@ function CinemaApp() {
               <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#E50914' }}>{allCatalogMovies.length} phim</Text>
             </View>
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: 10 }}>
-              <Text style={{ fontSize: 12.5, fontWeight: '700', color: '#8E8E93' }}>Phiên bản Cinema VIP</Text>
+              <Text style={{ fontSize: 12.5, fontWeight: '700', color: '#8E8E93' }}>Phiên bản CineFree</Text>
               <Text style={{ fontSize: 12.5, fontWeight: '800', color: isLight ? '#000000' : '#FFFFFF' }}>v2.0.5 (Standalone)</Text>
             </View>
           </View>
@@ -9798,7 +12376,10 @@ function CinemaApp() {
           {/* 📱 FOOTER NAVIGATION BAR CHUYÊN NGHIỆP (NETFLIX/CINEMA STANDARD) */}
           {/* ═══════════════════════════════════════════════════════════════ */}
           {activeMainTab !== 'profile' && activeMainTab !== 'watchRoom' && (
-          <View
+          <GlassEffectView
+            {...(Platform.OS === 'ios' && isLiquidGlassEnabled
+              ? { glassEffectStyle: 'regular', colorScheme: isLight ? 'light' : 'dark' }
+              : {})}
             style={[
               isLiquidGlassEnabled
                 ? {
@@ -9812,7 +12393,9 @@ function CinemaApp() {
                     paddingVertical: 7,
                     paddingHorizontal: 8,
                     borderRadius: 28,
-                    backgroundColor: isLight ? 'rgba(255, 255, 255, 0.72)' : 'rgba(18, 20, 30, 0.66)',
+                    backgroundColor: Platform.OS === 'ios'
+                      ? 'transparent'
+                      : (isLight ? 'rgba(255, 255, 255, 0.72)' : 'rgba(18, 20, 30, 0.66)'),
                     borderWidth: 1.2,
                     borderColor: isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(255, 255, 255, 0.22)',
                     shadowColor: '#000000',
@@ -9820,16 +12403,18 @@ function CinemaApp() {
                     shadowOpacity: 0.42,
                     shadowRadius: 20,
                     zIndex: 80,
+                    overflow: 'visible',
                   }
                 : {
                     flexDirection: 'row',
                     alignItems: 'center',
                     justifyContent: 'space-around',
-                    paddingTop: 8,
+                    paddingTop: 7,
                     paddingBottom: Platform.OS === 'ios' ? 24 : 10,
                     backgroundColor: themePalette.surface,
                     borderTopWidth: 1,
                     borderTopColor: themePalette.border,
+                    overflow: 'visible',
                   },
               glassWebStyle,
             ]}
@@ -9839,15 +12424,18 @@ function CinemaApp() {
               activeOpacity={0.75}
               onPress={() => {
                 setActiveMainTab('home');
+                setHomeSubTab('all');
                 setCinemaTab('explore');
               }}
               style={{
                 alignItems: 'center',
                 gap: 3,
                 flex: 1,
-                paddingVertical: isLiquidGlassEnabled ? 5 : 0,
-                borderRadius: 20,
-                backgroundColor: isLiquidGlassEnabled && activeMainTab === 'home' ? themePalette.accentSoft : 'transparent',
+                height: 50,
+                justifyContent: 'center',
+                paddingVertical: 0,
+                borderRadius: 17,
+                backgroundColor: 'transparent',
               }}
             >
               <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
@@ -9855,7 +12443,7 @@ function CinemaApp() {
                   d="M3 10.5L12 3L21 10.5V20C21 20.6 20.6 21 20 21H15V14H9V21H4C3.4 21 3 20.6 3 20V10.5Z"
                   stroke={activeMainTab === 'home' ? themePalette.accent : '#8E8E93'}
                   strokeWidth="2"
-                  fill={activeMainTab === 'home' ? themePalette.accentSoft : 'none'}
+                  fill="none"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
@@ -9875,9 +12463,11 @@ function CinemaApp() {
                 alignItems: 'center',
                 gap: 3,
                 flex: 1,
-                paddingVertical: isLiquidGlassEnabled ? 5 : 0,
-                borderRadius: 20,
-                backgroundColor: isLiquidGlassEnabled && activeMainTab === 'ranking' ? themePalette.accentSoft : 'transparent',
+                height: 50,
+                justifyContent: 'center',
+                paddingVertical: 0,
+                borderRadius: 17,
+                backgroundColor: 'transparent',
               }}
             >
               <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
@@ -9892,7 +12482,7 @@ function CinemaApp() {
                   d="M6 4H18V11C18 14.31 15.31 17 12 17C8.69 17 6 14.31 6 11V4Z"
                   stroke={activeMainTab === 'ranking' ? themePalette.accent : '#8E8E93'}
                   strokeWidth="2"
-                  fill={activeMainTab === 'ranking' ? themePalette.accentSoft : 'none'}
+                  fill="none"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
@@ -9911,7 +12501,58 @@ function CinemaApp() {
               </Text>
             </TouchableOpacity>
 
-            {/* 3. Khám Phá / Cào Phim */}
+            {/* 3. Khám phá nổi bật */}
+            <TouchableOpacity
+              activeOpacity={0.82}
+              onPress={() => setActiveMainTab('discover')}
+              style={{
+                alignItems: 'center',
+                flex: 1,
+                justifyContent: 'flex-end',
+                height: 50,
+                paddingBottom: 0,
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={appLanguage === 'en' ? 'Open the Discover community page' : 'Mở trang Khám Phá cộng đồng'}
+            >
+              <View
+                style={{
+                  position: 'absolute',
+                  top: -25,
+                  width: 54,
+                  height: 54,
+                  borderRadius: 27,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: isLight ? 'rgba(255,255,255,0.82)' : 'rgba(36,38,46,0.88)',
+                  borderWidth: 3,
+                  borderColor: isLight ? 'rgba(255,255,255,0.96)' : 'rgba(255,255,255,0.42)',
+                  shadowColor: '#000000',
+                  shadowOffset: { width: 0, height: 4 },
+                  shadowOpacity: 0.24,
+                  shadowRadius: 8,
+                  elevation: 8,
+                }}
+              >
+                <Svg width={23} height={23} viewBox="0 0 24 24" fill="none">
+                  <SvgCircle cx="11" cy="11" r="7.5" stroke={activeMainTab === 'discover' ? themePalette.accent : (isLight ? '#3A3A3C' : '#FFFFFF')} strokeWidth="2" />
+                  <SvgPath d="M16.5 16.5L21 21M11 7V11L14 13" stroke={activeMainTab === 'discover' ? themePalette.accent : (isLight ? '#3A3A3C' : '#FFFFFF')} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                </Svg>
+              </View>
+              <Text
+                numberOfLines={1}
+                style={{
+                  fontSize: 10.5 * fontMult,
+                  fontWeight: activeMainTab === 'discover' ? '800' : (isBoldText ? '700' : '600'),
+                  color: activeMainTab === 'discover' ? themePalette.accent : '#8E8E93',
+                  marginTop: 2,
+                }}
+              >
+                {appLanguage === 'en' ? 'Discover' : 'Khám Phá'}
+              </Text>
+            </TouchableOpacity>
+
+            {/* 4. Kho Phim */}
             <TouchableOpacity
               activeOpacity={0.75}
               onPress={() => {
@@ -9922,21 +12563,23 @@ function CinemaApp() {
                 alignItems: 'center',
                 gap: 3,
                 flex: 1,
-                paddingVertical: isLiquidGlassEnabled ? 5 : 0,
-                borderRadius: 20,
-                backgroundColor: isLiquidGlassEnabled && activeMainTab === 'search' ? themePalette.accentSoft : 'transparent',
+                height: 50,
+                justifyContent: 'center',
+                paddingVertical: 0,
+                borderRadius: 17,
+                backgroundColor: 'transparent',
               }}
             >
               <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
-                <SvgCircle cx="12" cy="12" r="10" stroke={activeMainTab === 'search' ? themePalette.accent : '#8E8E93'} strokeWidth="2" />
-                <SvgPolygon points="16.24,7.76 14.12,14.12 7.76,16.24 9.88,9.88" fill={activeMainTab === 'search' ? themePalette.accent : '#8E8E93'} />
+                <SvgPath d="M4 5.5C4 4.67 4.67 4 5.5 4H20V18H6C4.9 18 4 18.9 4 20V5.5ZM4 20C4 18.9 4.9 18 6 18H20" stroke={activeMainTab === 'search' ? themePalette.accent : '#8E8E93'} strokeWidth="1.8" strokeLinejoin="round" />
+                <SvgPath d="M8 8H16M8 11.5H16" stroke={activeMainTab === 'search' ? themePalette.accent : '#8E8E93'} strokeWidth="1.8" strokeLinecap="round" />
               </Svg>
               <Text style={{ fontSize: 11 * fontMult, fontWeight: activeMainTab === 'search' ? '800' : (isBoldText ? '700' : '500'), color: activeMainTab === 'search' ? themePalette.accent : '#8E8E93' }}>
-                {appLanguage === 'en' ? 'Explore' : 'Kho Phim'}
+                {appLanguage === 'en' ? 'Library' : 'Kho Phim'}
               </Text>
             </TouchableOpacity>
 
-            {/* 4. Cài Đặt */}
+            {/* 5. Cài Đặt */}
             <TouchableOpacity
               activeOpacity={0.75}
               onPress={() => setActiveMainTab('settings')}
@@ -9944,9 +12587,11 @@ function CinemaApp() {
                 alignItems: 'center',
                 gap: 3,
                 flex: 1,
-                paddingVertical: isLiquidGlassEnabled ? 5 : 0,
-                borderRadius: 20,
-                backgroundColor: isLiquidGlassEnabled && activeMainTab === 'settings' ? themePalette.accentSoft : 'transparent',
+                height: 50,
+                justifyContent: 'center',
+                paddingVertical: 0,
+                borderRadius: 17,
+                backgroundColor: 'transparent',
               }}
             >
               <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
@@ -9961,7 +12606,7 @@ function CinemaApp() {
                 {appLanguage === 'en' ? 'Settings' : 'Cài Đặt'}
               </Text>
             </TouchableOpacity>
-          </View>
+          </GlassEffectView>
           )}
 
       {/* TRANG RIÊNG: XEM PHIM CAO CẤP CHUẨN NETFLIX / FPT PLAY VIP                */}
@@ -10007,7 +12652,7 @@ function CinemaApp() {
 
               <View style={{ flex: 1, paddingHorizontal: 12, alignItems: 'center', justifyContent: 'center' }}>
                 <Text style={{ fontSize: 14, fontWeight: '800', color: '#FFFFFF' }} numberOfLines={1}>
-                  {previewMovieItem?.title || previewVideoTitle || 'Rạp Phim VIP'}
+                  {previewVideoTitle || previewMovieItem?.title || 'Rạp Phim VIP'}
                 </Text>
               </View>
 
@@ -10019,7 +12664,7 @@ function CinemaApp() {
                       navigator.clipboard.writeText(toShare);
                       triggerToast('Đã sao chép liên kết phim vào bộ nhớ tạm!', 'Chia Sẻ', 'success');
                     } else {
-                      Share.share({ title: previewVideoTitle, url: toShare, message: `Xem phim ${previewVideoTitle} trên LockX Cinema: ${toShare}` }).catch(() => {});
+                      Share.share({ title: previewVideoTitle, url: toShare, message: `Xem phim ${previewVideoTitle} trên CineFree: ${toShare}` }).catch(() => {});
                     }
                   }}
                   activeOpacity={0.8}
@@ -10096,7 +12741,7 @@ function CinemaApp() {
                 return (
                   <View style={{ width: '100%' }}>
                     <View
-                      id="lockx-video-player-container"
+                      id="cinefree-video-player-container"
                       onLayout={(e) => {
                         const w = e.nativeEvent.layout.width;
                         if (w > 0 && Math.abs(w - cinemaPlayerScreenWidth) > 2) {
@@ -10113,17 +12758,88 @@ function CinemaApp() {
                         borderBottomColor: 'rgba(255, 255, 255, 0.1)',
                       }}
                     >
-                      {Platform.OS === 'web' ? (
+                      {Platform.OS === 'web' && previewPlayerMode === 'stream' ? (
+                        <View style={{ width: '100%', height: '100%', position: 'relative', backgroundColor: '#000000' }}>
+                          {React.createElement('video', {
+                            id: 'cinefree-cinema-video',
+                            key: `video-${previewVideoUrl}-${previewPlaybackRevision}`,
+                            controls: true,
+                            autoPlay: true,
+                            playsInline: true,
+                            crossOrigin: 'anonymous',
+                            style: {
+                              width: isMobileScaled ? targetWidth : '100%',
+                              height: isMobileScaled ? targetHeight : '100%',
+                              border: 'none',
+                              backgroundColor: '#000000',
+                              display: 'block',
+                              objectFit: 'contain',
+                              ...(isMobileScaled ? {
+                                transform: `scale(${scaleRatio})`,
+                                transformOrigin: 'top left',
+                              } : {}),
+                            },
+                          })}
+                          {Boolean(previewPlaybackError) && (
+                            <View
+                              style={{
+                                position: 'absolute',
+                                left: 12,
+                                right: 12,
+                                bottom: 12,
+                                padding: 12,
+                                borderRadius: 10,
+                                backgroundColor: 'rgba(20, 20, 24, 0.94)',
+                                borderWidth: 1,
+                                borderColor: 'rgba(255,255,255,0.12)',
+                              }}
+                            >
+                              <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '800', marginBottom: 4 }}>
+                                Không tải được nguồn phát
+                              </Text>
+                              <Text style={{ color: '#C4C4CC', fontSize: 11, lineHeight: 16 }}>
+                                {previewPlaybackError}
+                              </Text>
+                              {Boolean(previewEmbedUrl) && (
+                                <TouchableOpacity
+                                  activeOpacity={0.8}
+                                  onPress={() => {
+                                    setPreviewPlaybackError('');
+                                    setPreviewPlayerMode('embed');
+                                  }}
+                                  style={{
+                                    alignSelf: 'flex-start',
+                                    marginTop: 9,
+                                    paddingHorizontal: 10,
+                                    paddingVertical: 7,
+                                    borderRadius: 7,
+                                    backgroundColor: '#E50914',
+                                  }}
+                                >
+                                  <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '800' }}>
+                                    Thử player dự phòng
+                                  </Text>
+                                </TouchableOpacity>
+                              )}
+                            </View>
+                          )}
+                        </View>
+                      ) : Platform.OS === 'web' ? (
                         React.createElement('iframe', {
-                          id: 'lockx-cinema-iframe',
-                          key: `player-${previewPlayerMode}-${previewPlayerMode === 'stream' ? previewVideoUrl : previewEmbedUrl}`,
-                          src: previewPlayerMode === 'stream'
-                            ? (previewVideoUrl
-                                ? (previewVideoUrl.includes('.m3u8')
-                                    ? `https://player.phimapi.com/player/?url=${encodeURIComponent(previewVideoUrl)}`
-                                    : previewVideoUrl)
-                                : 'about:blank')
-                            : (previewEmbedUrl || (previewVideoUrl ? `https://player.phimapi.com/player/?url=${encodeURIComponent(previewVideoUrl)}` : 'about:blank')),
+                          id: 'cinefree-cinema-iframe',
+                          key: `player-${previewPlayerMode}-${previewPlayerMode === 'stream' ? previewVideoUrl : previewEmbedUrl}-${previewPlaybackRevision}`,
+                          src: (() => {
+                            const rawSrc = previewPlayerMode === 'stream'
+                              ? (previewVideoUrl
+                                  ? (previewVideoUrl.includes('.m3u8')
+                                      ? `https://player.phimapi.com/player/?url=${encodeURIComponent(previewVideoUrl)}&autoplay=1`
+                                      : previewVideoUrl)
+                                  : 'about:blank')
+                              : (previewEmbedUrl || (previewVideoUrl ? `https://player.phimapi.com/player/?url=${encodeURIComponent(previewVideoUrl)}&autoplay=1` : 'about:blank'));
+                            if (!rawSrc || rawSrc === 'about:blank') return 'about:blank';
+                            if (/autoplay=/i.test(rawSrc)) return rawSrc;
+                            return `${rawSrc}${rawSrc.includes('?') ? '&' : '?'}autoplay=1`;
+                          })(),
                           style: {
                             width: isMobileScaled ? targetWidth : '100%',
                             height: isMobileScaled ? targetHeight : '100%',
@@ -10137,6 +12853,14 @@ function CinemaApp() {
                           },
                           allow: 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen',
                           allowFullScreen: true,
+                          onError: () => {
+                            if (previewPlayerMode === 'stream' && previewEmbedUrl) {
+                              setPreviewPlayerMode('embed');
+                              triggerToast('Luồng chính gặp lỗi, đang chuyển sang player dự phòng.', 'Đổi Player', 'warning', 'swap-horizontal');
+                            } else {
+                              triggerToast('Player không tải được nguồn này. Hãy thử Chọn Server hoặc làm mới nguồn phim.', 'Lỗi Phát Video', 'error', 'alert-circle-outline');
+                            }
+                          },
                         })
                       ) : (() => {
                         const isDirectHls = previewPlayerMode === 'stream' && previewVideoUrl && previewVideoUrl.includes('.m3u8');
@@ -10157,16 +12881,23 @@ function CinemaApp() {
     (function(){
       var src = "${safeM3u8}";
       var video = document.getElementById('v');
+      function tryPlay() {
+        video.play().catch(function(){
+          video.muted = true;
+          video.play().catch(function(){});
+        });
+      }
       if (video.canPlayType('application/vnd.apple.mpegurl')) {
         video.src = src;
-        video.play().catch(function(){});
+        tryPlay();
       } else if (window.Hls && Hls.isSupported()) {
         var hls = new Hls();
         hls.loadSource(src);
         hls.attachMedia(video);
-        hls.on(Hls.Events.MANIFEST_PARSED, function() { video.play().catch(function(){}); });
+        hls.on(Hls.Events.MANIFEST_PARSED, function() { tryPlay(); });
       } else {
         video.src = src;
+        tryPlay();
       }
     })();
   </script>
@@ -10179,7 +12910,7 @@ function CinemaApp() {
                         return (
                           <NativeWebView
                             ref={nativeWebViewRef}
-                            key={`native-player-${previewPlayerMode}-${previewVideoUrl}-${previewEmbedUrl}`}
+                            key={`native-player-${previewPlayerMode}-${previewVideoUrl}-${previewEmbedUrl}-${previewPlaybackRevision}`}
                             source={isDirectHls ? { html: hlsHtml, baseUrl: 'https://cinefree.app' } : { uri: targetUri }}
                             style={{ flex: 1, width: '100%', height: '100%', backgroundColor: '#000000' }}
                             allowsInlineMediaPlayback
@@ -10196,6 +12927,10 @@ function CinemaApp() {
                                 nativeEvent?.description || 'Không thể phát luồng video này',
                                 `Mode: ${previewPlayerMode}\nStream: ${previewVideoUrl || 'N/A'}\nEmbed: ${previewEmbedUrl || 'N/A'}`
                               );
+                              if (previewPlayerMode === 'stream' && previewEmbedUrl) {
+                                setPreviewPlayerMode('embed');
+                                triggerToast('Luồng chính gặp lỗi, đang chuyển sang player dự phòng.', 'Đổi Player', 'warning', 'swap-horizontal');
+                              }
                             }}
                             onHttpError={(syntheticEvent: any) => {
                               const { nativeEvent } = syntheticEvent;
@@ -10204,6 +12939,10 @@ function CinemaApp() {
                                 `Máy chủ trả về mã HTTP ${nativeEvent?.statusCode}`,
                                 `URL: ${nativeEvent?.url || targetUri}`
                               );
+                              if (previewPlayerMode === 'stream' && previewEmbedUrl) {
+                                setPreviewPlayerMode('embed');
+                                triggerToast('Máy chủ luồng chính lỗi; đã chuyển sang player dự phòng.', 'Đổi Player', 'warning', 'swap-horizontal');
+                              }
                             }}
                             renderLoading={() => (
                               <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: '#000000', justifyContent: 'center', alignItems: 'center' }}>
@@ -10225,7 +12964,7 @@ function CinemaApp() {
               <View style={{ paddingHorizontal: 16, paddingTop: 4 }}>
                 {/* Title */}
                 <Text style={{ fontSize: 21, fontWeight: '900', color: '#FFFFFF', lineHeight: 28, marginBottom: 6 }}>
-                  {previewMovieItem?.title || previewVideoTitle}
+                  {previewVideoTitle || previewMovieItem?.title}
                 </Text>
 
                 {/* Badges Info Row */}
@@ -10268,8 +13007,9 @@ function CinemaApp() {
                   numberOfLines={isSynopsisExpanded ? undefined : 3}
                   style={{ fontSize: 12.5, color: '#D1D5DB', lineHeight: 18, marginBottom: 4 }}
                 >
-                  {previewMovieItem?.synopsis ||
-                    'Phim điện ảnh chiếu rạp chất lượng cao được bóc tách từ máy chủ HLS CDN siêu tốc, hỗ trợ độ phân giải Full HD, phụ đề tiếng Việt và âm thanh vòm chuẩn rạp chiếu.'}
+                  {(previewMovieItem?.synopsis
+                    ? String(previewMovieItem.synopsis).replace(/<[^>]*>?/gm, '').trim()
+                    : 'Phim điện ảnh chiếu rạp chất lượng cao được bóc tách từ máy chủ HLS CDN siêu tốc, hỗ trợ độ phân giải Full HD, phụ đề tiếng Việt và âm thanh vòm chuẩn rạp chiếu.')}
                 </Text>
                 <TouchableOpacity
                   onPress={() => setIsSynopsisExpanded(!isSynopsisExpanded)}
@@ -10285,13 +13025,13 @@ function CinemaApp() {
                   {previewMovieItem?.cast && (
                     <Text style={{ fontSize: 11, color: '#8E8E93' }} numberOfLines={1}>
                       <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Diễn viên: </Text>
-                      {previewMovieItem.cast}
+                      {movieMetadataText(previewMovieItem.cast)}
                     </Text>
                   )}
                   {previewMovieItem?.director && (
                     <Text style={{ fontSize: 11, color: '#8E8E93' }} numberOfLines={1}>
                       <Text style={{ color: '#FFFFFF', fontWeight: '700' }}>Đạo diễn: </Text>
-                      {previewMovieItem.director}
+                      {movieMetadataText(previewMovieItem.director)}
                     </Text>
                   )}
                   <Text style={{ fontSize: 11, color: '#8E8E93' }}>
@@ -10319,6 +13059,7 @@ function CinemaApp() {
                     return (
                       <TouchableOpacity
                         onPress={() => {
+                          if (!requireUserLogin('danh sách Xem Sau')) return;
                           if (isSavedInList) {
                             const next = watchLaterMovies.filter((m: any) => (m.code || m.slug || m.title) !== currentKey);
                             setWatchLaterMovies(next);
@@ -10364,6 +13105,7 @@ function CinemaApp() {
                     return (
                       <TouchableOpacity
                         onPress={() => {
+                          if (!requireUserLogin('danh sách Yêu Thích')) return;
                           if (isLikedInList) {
                             const next = favoriteMovies.filter((m: any) => (m.code || m.slug || m.title) !== currentKey);
                             setFavoriteMovies(next);
@@ -10453,12 +13195,15 @@ function CinemaApp() {
                   </TouchableOpacity>
                 </View>
 
-                {/* ── 4. TABS NAVIGATION (BÌNH LUẬN | TƯƠNG TỰ | CHỌN SERVER) ── */}
+                {/* ── 4. TABS NAVIGATION (TẬP PHIM | SERVER | TƯƠNG TỰ | BÌNH LUẬN) ── */}
                 <View style={{ flexDirection: 'row', gap: 14, marginBottom: 14, borderBottomWidth: 1, borderBottomColor: 'rgba(255,255,255,0.08)' }}>
                   {[
-                    { key: 'comments', label: `Bình Luận (${movieComments.length})`, icon: null },
+                    ...(previewEpisodes.length > 1
+                      ? [{ key: 'episodes', label: `Tập Phim (${previewEpisodes.length})`, icon: 'episodes' }]
+                      : []),
+                    { key: 'server', label: 'Server', icon: 'server' },
                     { key: 'similar', label: 'Nội Dung Tương Tự', icon: null },
-                    { key: 'episodes', label: 'Chọn Server', icon: 'server' },
+                    { key: 'comments', label: `Bình Luận (${movieComments.length})`, icon: null },
                   ].map((tab) => {
                     const isActive = playerTab === tab.key;
                     return (
@@ -10474,7 +13219,7 @@ function CinemaApp() {
                           gap: 5,
                         }}
                       >
-                        {tab.icon === 'server' && (
+                        {(tab.icon === 'server' || tab.icon === 'episodes') && (
                           <Svg width={13} height={13} viewBox="0 0 24 24" fill="none">
                             <SvgPath d="M3 6H21M3 12H21M3 18H21" stroke={isActive ? '#FFFFFF' : '#8E8E93'} strokeWidth="2.5" strokeLinecap="round" />
                           </Svg>
@@ -10487,19 +13232,21 @@ function CinemaApp() {
                   })}
                 </View>
 
-                {/* TAB 1: TẬP PHIM & SERVER */}
-                {playerTab === 'episodes' && (
+                {/* TAB 2: SERVER */}
+                {playerTab === 'server' && (
                   <View style={{ gap: 10 }}>
                     {/* Server Toggle Pills */}
                     <View style={{ flexDirection: 'row', gap: 8, marginBottom: 6 }}>
                       <TouchableOpacity
                         activeOpacity={0.8}
+                        disabled={!previewVideoUrl}
                         onPress={() => {
                           setPreviewPlayerMode('stream');
                           triggerToast('Đã chọn Server 1 (HLS VIP 1080p CDN)', 'Đổi Server', 'info');
                         }}
                         style={{
                           flex: 1,
+                          opacity: previewVideoUrl ? 1 : 0.45,
                           flexDirection: 'row',
                           alignItems: 'center',
                           justifyContent: 'center',
@@ -10521,12 +13268,14 @@ function CinemaApp() {
 
                       <TouchableOpacity
                         activeOpacity={0.8}
+                        disabled={!previewEmbedUrl}
                         onPress={() => {
                           setPreviewPlayerMode('embed');
                           triggerToast('Đã chọn Server 2 (Web Player Embed)', 'Đổi Server', 'info');
                         }}
                         style={{
                           flex: 1,
+                          opacity: previewEmbedUrl ? 1 : 0.45,
                           flexDirection: 'row',
                           alignItems: 'center',
                           justifyContent: 'center',
@@ -10546,87 +13295,215 @@ function CinemaApp() {
                         </Text>
                       </TouchableOpacity>
                     </View>
+                  </View>
+                )}
 
-                    {/* Episodes List Cards */}
-                    {cinemaEpisodes.length > 0 ? (
-                      cinemaEpisodes.map((ep, idx) => (
-                        <TouchableOpacity
-                          key={idx}
-                          activeOpacity={0.8}
-                          onPress={() => {
-                            setCinemaSelectedEpisode(idx);
-                            setPreviewVideoUrl(ep.m3u8);
-                            setPreviewEmbedUrl(ep.embed);
-                            triggerToast(`Đang phát: ${ep.label}`, 'Chuyển Tập', 'success');
-                          }}
-                          style={{
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            backgroundColor: cinemaSelectedEpisode === idx ? 'rgba(229, 9, 20, 0.15)' : '#121217',
-                            borderWidth: 1,
-                            borderColor: cinemaSelectedEpisode === idx ? '#E50914' : 'rgba(255,255,255,0.06)',
-                            padding: 12,
-                            borderRadius: 12,
-                            gap: 12,
-                          }}
-                        >
-                          <View
-                            style={{
-                              width: 38,
-                              height: 38,
-                              borderRadius: 8,
-                              backgroundColor: cinemaSelectedEpisode === idx ? '#E50914' : '#22222A',
-                              justifyContent: 'center',
-                              alignItems: 'center',
-                            }}
-                          >
-                            <Svg width={14} height={14} viewBox="0 0 24 24" fill="#FFFFFF">
-                              <SvgPolygon points="5,3 19,12 5,21" />
-                            </Svg>
+                {/* TAB 1: TẬP PHIM */}
+                {playerTab === 'episodes' && (
+                  <View style={{ gap: 10 }}>
+
+                    {/* Chọn Âm Thanh / Ngôn Ngữ: Vietsub & Lồng Tiếng */}
+                    {previewEpisodes.length > 0 && (() => {
+                      const isDubServer = (srv: string) => /lồng|thuyết minh|long tieng|thuyet minh|dub/i.test(srv || '');
+                      const vietsubEps = previewEpisodes.map((ep, idx) => ({ ep, idx })).filter(({ ep }) => !isDubServer(ep.serverName));
+                      const dubEps = previewEpisodes.map((ep, idx) => ({ ep, idx })).filter(({ ep }) => isDubServer(ep.serverName));
+                      const visibleEpisodes =
+                        episodeAudioFilter === 'vietsub'
+                          ? vietsubEps
+                          : episodeAudioFilter === 'dub'
+                            ? dubEps
+                            : previewEpisodes.map((ep, idx) => ({ ep, idx }));
+
+                      return (
+                        <>
+                          <View style={{ flexDirection: 'row', gap: 8, marginBottom: 4 }}>
+                            {[
+                              { key: 'all', label: `Tất cả (${previewEpisodes.length})`, count: previewEpisodes.length },
+                              { key: 'vietsub', label: `Vietsub (${vietsubEps.length})`, count: vietsubEps.length },
+                              { key: 'dub', label: `Lồng Tiếng (${dubEps.length})`, count: dubEps.length },
+                            ].map((audioTab) => {
+                              const isAct = episodeAudioFilter === audioTab.key;
+                              const isDisabled = audioTab.key !== 'all' && audioTab.count === 0;
+                              return (
+                                <TouchableOpacity
+                                  key={audioTab.key}
+                                  activeOpacity={0.8}
+                                  disabled={isDisabled}
+                                  onPress={() => {
+                                    setEpisodeAudioFilter(audioTab.key as any);
+                                    if (audioTab.key === 'vietsub' && vietsubEps.length > 0) {
+                                      handleSelectPreviewEpisode(vietsubEps[0].ep, vietsubEps[0].idx);
+                                    } else if (audioTab.key === 'dub' && dubEps.length > 0) {
+                                      handleSelectPreviewEpisode(dubEps[0].ep, dubEps[0].idx);
+                                    }
+                                  }}
+                                  style={{
+                                    flex: 1,
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    gap: 5,
+                                    paddingVertical: 8,
+                                    paddingHorizontal: 6,
+                                    borderRadius: 10,
+                                    opacity: isDisabled ? 0.4 : 1,
+                                    backgroundColor: isAct ? 'rgba(229, 9, 20, 0.16)' : '#14141C',
+                                    borderWidth: 1,
+                                    borderColor: isAct ? '#E50914' : 'rgba(255,255,255,0.08)',
+                                  }}
+                                >
+                                  <Svg width={14} height={14} viewBox="0 0 24 24" fill="none">
+                                    {audioTab.key === 'dub' ? (
+                                      <SvgPath d="M12 1A3 3 0 009 4V12A3 3 0 0015 12V4A3 3 0 0012 1ZM19 10V12A7 7 0 015 12V10M12 19V23M8 23H16" stroke={isAct ? '#E50914' : '#9CA3AF'} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                                    ) : audioTab.key === 'vietsub' ? (
+                                      <>
+                                        <SvgRect x="2" y="4" width="20" height="16" rx="3" stroke={isAct ? '#E50914' : '#9CA3AF'} strokeWidth="2" />
+                                        <SvgPath d="M6 12H10M12 12H18M6 16H13M15 16H18" stroke={isAct ? '#E50914' : '#9CA3AF'} strokeWidth="2" strokeLinecap="round" />
+                                      </>
+                                    ) : (
+                                      <>
+                                        <SvgRect x="3" y="3" width="8" height="8" rx="2" stroke={isAct ? '#E50914' : '#9CA3AF'} strokeWidth="2" />
+                                        <SvgRect x="13" y="3" width="8" height="8" rx="2" stroke={isAct ? '#E50914' : '#9CA3AF'} strokeWidth="2" />
+                                        <SvgRect x="3" y="13" width="8" height="8" rx="2" stroke={isAct ? '#E50914' : '#9CA3AF'} strokeWidth="2" />
+                                        <SvgRect x="13" y="13" width="8" height="8" rx="2" stroke={isAct ? '#E50914' : '#9CA3AF'} strokeWidth="2" />
+                                      </>
+                                    )}
+                                  </Svg>
+                                  <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: isAct ? '800' : '600', color: isAct ? '#E50914' : '#D1D5DB' }}>
+                                    {audioTab.label}
+                                  </Text>
+                                </TouchableOpacity>
+                              );
+                            })}
                           </View>
 
-                          <View style={{ flex: 1 }}>
-                            <Text style={{ fontSize: 13, fontWeight: '800', color: '#FFFFFF' }}>
-                              {ep.label}
+                          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4, marginBottom: 4 }}>
+                            <Text style={{ color: '#FFFFFF', fontSize: 12.5, fontWeight: '800' }}>
+                              Danh sách tập ({visibleEpisodes.length})
                             </Text>
-                            <Text style={{ fontSize: 11, color: '#8E8E93', marginTop: 2 }}>
-                              {ep.serverName || 'Server VIP'} • Full HD 1080p
+                            <Text style={{ color: '#8E8E93', fontSize: 11, fontWeight: '600' }}>
+                              Đang phát: {previewEpisodes[previewSelectedEpisode]?.label || 'Tập 1'}
                             </Text>
                           </View>
 
-                          <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 4, backgroundColor: 'rgba(255,255,255,0.08)' }}>
-                            <Text style={{ fontSize: 10, fontWeight: '700', color: '#34C759' }}>Phát</Text>
-                          </View>
-                        </TouchableOpacity>
-                      ))
-                    ) : (
-                      <View
-                        style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          backgroundColor: '#121217',
-                          padding: 14,
-                          borderRadius: 12,
-                          gap: 12,
-                          borderWidth: 1,
-                          borderColor: 'rgba(255,255,255,0.06)',
-                        }}
-                      >
-                        <View style={{ width: 42, height: 42, borderRadius: 8, backgroundColor: '#E50914', justifyContent: 'center', alignItems: 'center' }}>
-                          <Svg width={16} height={16} viewBox="0 0 24 24" fill="#FFFFFF">
-                            <SvgPolygon points="5,3 19,12 5,21" />
-                          </Svg>
-                        </View>
-                        <View style={{ flex: 1 }}>
-                          <Text style={{ fontSize: 13.5, fontWeight: '800', color: '#FFFFFF' }}>
-                            Bản Chiếu Rạp Đầy Đủ (Full Movie)
-                          </Text>
-                          <Text style={{ fontSize: 11, color: '#8E8E93', marginTop: 2 }}>
-                            {previewMovieItem?.duration || '115 phút'} • Bản gốc chuẩn rạp 1080p
-                          </Text>
-                        </View>
-                      </View>
-                    )}
+                          {previewEpisodes.length > 1 ? (
+                            <View style={{ gap: 12 }}>
+                              {[
+                                { key: 'vietsub', title: '#Vietsub:', items: vietsubEps },
+                                { key: 'dub', title: '#Lồng Tiếng:', items: dubEps },
+                              ]
+                                .filter((group) => {
+                                  if (group.items.length === 0) return false;
+                                  if (episodeAudioFilter === 'vietsub') return group.key === 'vietsub';
+                                  if (episodeAudioFilter === 'dub') return group.key === 'dub';
+                                  return true;
+                                })
+                                .map((group) => {
+                                  const seenEpKeys = new Set<string>();
+                                  const uniqueItems = group.items.filter(({ ep }) => {
+                                    const rawNum = ep.label.match(/\d+/)?.[0];
+                                    const normKey = rawNum ? String(parseInt(rawNum, 10)) : ep.label.trim().toLowerCase();
+                                    if (seenEpKeys.has(normKey)) return false;
+                                    seenEpKeys.add(normKey);
+                                    return true;
+                                  });
+                                  return (
+                                  <View
+                                    key={group.key}
+                                    style={{
+                                      backgroundColor: '#12131A',
+                                      borderRadius: 14,
+                                      padding: 14,
+                                      borderWidth: 1,
+                                      borderColor: 'rgba(255,255,255,0.06)',
+                                      gap: 12,
+                                    }}
+                                  >
+                                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+                                      <Svg width={15} height={15} viewBox="0 0 24 24" fill="none">
+                                        <SvgRect x="2" y="4" width="20" height="16" rx="2" stroke="#E50914" strokeWidth="2" />
+                                        <SvgPath d="M7 4V20M17 4V20M2 9H7M2 15H7M17 9H22M17 15H22" stroke="#E50914" strokeWidth="2" />
+                                      </Svg>
+                                      <Text style={{ color: '#FFFFFF', fontSize: 13.5, fontWeight: '800' }}>
+                                        {group.title}
+                                      </Text>
+                                    </View>
+
+                                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                                      {uniqueItems.map(({ ep, idx }) => {
+                                        const episodeNumber = ep.label.match(/\d+/)?.[0] || ep.label;
+                                        const isSelected = previewSelectedEpisode === idx;
+                                        return (
+                                          <TouchableOpacity
+                                            key={`${ep.serverName}-${ep.label}-${idx}`}
+                                            accessibilityRole="button"
+                                            accessibilityLabel={`Phát tập ${episodeNumber}`}
+                                            accessibilityState={{ selected: isSelected }}
+                                            activeOpacity={0.78}
+                                            onPress={() => handleSelectPreviewEpisode(ep, idx)}
+                                            style={{
+                                              flexBasis: '18%',
+                                              flexGrow: 1,
+                                              minWidth: 46,
+                                              paddingVertical: 10,
+                                              paddingHorizontal: 4,
+                                              borderRadius: 8,
+                                              alignItems: 'center',
+                                              justifyContent: 'center',
+                                              backgroundColor: isSelected ? '#E50914' : '#1E202B',
+                                              borderWidth: 1,
+                                              borderColor: isSelected ? '#FF3B47' : 'rgba(255,255,255,0.05)',
+                                            }}
+                                          >
+                                            <Text
+                                              numberOfLines={1}
+                                              style={{
+                                                fontSize: 13,
+                                                fontWeight: isSelected ? '900' : '700',
+                                                color: isSelected ? '#FFFFFF' : '#D1D5DB',
+                                              }}
+                                            >
+                                              {episodeNumber}
+                                            </Text>
+                                          </TouchableOpacity>
+                                        );
+                                      })}
+                                    </View>
+                                  </View>
+                                  );
+                                })}
+                            </View>
+                          ) : (
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                alignItems: 'center',
+                                backgroundColor: '#121217',
+                                padding: 14,
+                                borderRadius: 12,
+                                gap: 12,
+                                borderWidth: 1,
+                                borderColor: 'rgba(255,255,255,0.06)',
+                              }}
+                            >
+                              <View style={{ width: 42, height: 42, borderRadius: 8, backgroundColor: themePalette.accent, justifyContent: 'center', alignItems: 'center' }}>
+                                <Svg width={16} height={16} viewBox="0 0 24 24" fill="#FFFFFF">
+                                  <SvgPolygon points="5,3 19,12 5,21" />
+                                </Svg>
+                              </View>
+                              <View style={{ flex: 1 }}>
+                                <Text style={{ fontSize: 13.5, fontWeight: '800', color: '#FFFFFF' }}>
+                                  {visibleEpisodes[0]?.ep?.label || 'Bản Chiếu Rạp Đầy Đủ (Full Movie)'}
+                                </Text>
+                                <Text style={{ fontSize: 11, color: '#8E8E93', marginTop: 2 }}>
+                                  {previewMovieItem?.duration || '115 phút'} • {visibleEpisodes[0]?.ep?.serverName || 'Chuẩn 1080p'}
+                                </Text>
+                              </View>
+                            </View>
+                          )}
+                        </>
+                      );
+                    })()}
                   </View>
                 )}
 
@@ -11000,7 +13877,7 @@ function CinemaApp() {
                     <Svg width={16} height={16} viewBox="0 0 24 24" fill="#E50914">
                       <SvgPath d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 14.5v-9l6 4.5-6 4.5z" />
                     </Svg>
-                    <Text style={{ fontSize: 13, fontWeight: '900', color: '#FFFFFF' }}>LockX Cinema</Text>
+                    <Text style={{ fontSize: 13, fontWeight: '900', color: '#FFFFFF' }}>CineFree</Text>
                     <View style={{ backgroundColor: '#E50914', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 3 }}>
                       <Text style={{ fontSize: 8, fontWeight: '800', color: '#FFFFFF' }}>VIP</Text>
                     </View>
@@ -11021,12 +13898,12 @@ function CinemaApp() {
                       <Text style={{ color: '#FFFFFF', fontSize: 10, fontWeight: '900' }}>L</Text>
                     </View>
                     <View>
-                      <Text style={{ fontSize: 11, fontWeight: '800', color: '#FFFFFF' }}>LockX Team</Text>
-                      <Text style={{ fontSize: 9.5, color: '#71717A' }}>LockX Toolbox Pro • Phiên bản 2026</Text>
+                      <Text style={{ fontSize: 11, fontWeight: '800', color: '#FFFFFF' }}>CineFree Team</Text>
+                      <Text style={{ fontSize: 9.5, color: '#71717A' }}>CineFree • Phiên bản 2026</Text>
                     </View>
                   </View>
                   <Text style={{ fontSize: 9, color: '#52525B', marginTop: 6, textAlign: 'center' }}>
-                    © 2026 LockX. Nội dung phim thuộc quyền sở hữu của nhà sản xuất.
+                    © 2026 CineFree. Nội dung phim thuộc quyền sở hữu của nhà sản xuất.
                   </Text>
                 </View>
               </View>
@@ -11040,20 +13917,20 @@ function CinemaApp() {
       <Modal visible={showReportedMoviesModal} animationType="slide" presentationStyle="fullScreen" onRequestClose={() => { setShowReportedMoviesModal(false); }}>
         <SafeAreaView style={{ flex: 1, backgroundColor: isLight ? '#F2F2F7' : '#000000' }}>
           {/* Top Navigation Bar Trang Riêng */}
-          <View style={[styles.fullScreenNavBar, isLight && { backgroundColor: '#FFFFFF', borderBottomColor: '#E5E5EA' }]}>
+          <View style={[appStyles.fullScreenNavBar, isLight && { backgroundColor: '#FFFFFF', borderBottomColor: '#E5E5EA' }]}>
             <TouchableOpacity
               onPress={() => {
                 setShowReportedMoviesModal(false);
               }}
-              style={styles.fullScreenNavBtn}
+              style={appStyles.fullScreenNavBtn}
               hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
             >
               <Svg width={22} height={22} viewBox="0 0 24 24" fill="none">
                 <SvgPath d="M15 19L8 12L15 5" stroke={appSettings.accentColor} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
               </Svg>
-              <Text style={[styles.fullScreenNavBtnText, { color: appSettings.accentColor }]}>Tiện Ích</Text>
+              <Text style={[appStyles.fullScreenNavBtnText, { color: appSettings.accentColor }]}>Tiện Ích</Text>
             </TouchableOpacity>
-            <Text style={[styles.fullScreenNavTitle, isLight && { color: '#000000' }]} numberOfLines={1}>
+            <Text style={[appStyles.fullScreenNavTitle, isLight && { color: '#000000' }]} numberOfLines={1}>
               Phim Báo Cáo Lỗi ({reportedBrokenMovies.length})
             </Text>
             <TouchableOpacity
