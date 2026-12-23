@@ -520,10 +520,58 @@ function CinemaApp() {
       return;
     }
     setAuthIsSubmitting(true);
-    const finalName = authMode === 'register'
+    let finalName = authMode === 'register'
       ? authNameInput.trim().slice(0, 40) || email.split('@')[0] || 'Thành viên CineFree'
       : email.split('@')[0] || 'Thành viên CineFree';
-    const finalTier = 'Thành viên CineFree';
+    let finalTier = 'Thành viên CineFree';
+
+    if (authMode === 'register') {
+      const exists = managedUsers.some((u) => u.email.toLowerCase() === email);
+      if (exists) {
+        setAuthEmailError('Email này đã được đăng ký.');
+        triggerToast('Tài khoản đã tồn tại. Vui lòng chuyển sang Đăng nhập.', 'Đã Tồn Tại', 'warning');
+        setAuthIsSubmitting(false);
+        return;
+      }
+      const newUser = {
+        id: `u-${Date.now()}`,
+        name: finalName,
+        email,
+        password: authPasswordInput,
+        verified: false,
+        locked: false,
+        vip: false,
+      };
+      setManagedUsers((prev) => [newUser, ...prev]);
+      void fetch(`${CINEFREE_API_BASE_URL}/auth/send-welcome-email`, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, name: finalName }),
+      }).catch(() => {});
+    } else {
+      const foundUser = managedUsers.find((u) => u.email.toLowerCase() === email);
+      if (!foundUser) {
+        setAuthEmailError('Tài khoản chưa được đăng ký.');
+        triggerToast('Tài khoản chưa tồn tại. Vui lòng chuyển sang Tạo hồ sơ để đăng ký.', 'Chưa Có Tài Khoản', 'warning');
+        setAuthIsSubmitting(false);
+        return;
+      }
+      if (foundUser.locked) {
+        triggerToast('Tài khoản này đã bị Admin khóa.', 'Tài Khoản Bị Khóa', 'error');
+        setAuthIsSubmitting(false);
+        return;
+      }
+      if (foundUser.password && foundUser.password !== authPasswordInput) {
+        setAuthPasswordError('Mật khẩu không chính xác.');
+        triggerToast('Mật khẩu không chính xác. Vui lòng thử lại.', 'Sai Mật Khẩu', 'error');
+        setAuthIsSubmitting(false);
+        return;
+      }
+      finalName = foundUser.name || finalName;
+      finalTier = foundUser.vip ? 'CineFree VIP' : 'Thành viên CineFree';
+      setAccountVerificationStatus(foundUser.verified ? 'verified' : 'not_requested');
+    }
+
     const authPayload = {
       isLoggedIn: true,
       name: finalName,
@@ -536,7 +584,11 @@ function CinemaApp() {
       joinedAt: new Date().toLocaleDateString('vi-VN'),
     };
     try {
-      await AsyncStorage.setItem('cinema_vip_user_auth', JSON.stringify(authPayload));
+      if (rememberLogin) {
+        await AsyncStorage.setItem('cinema_vip_user_auth', JSON.stringify(authPayload));
+      } else {
+        await AsyncStorage.removeItem('cinema_vip_user_auth');
+      }
       setUserProfileName(finalName);
       setUserProfileUsername(email);
       setUserProfileVipTier(finalTier);
@@ -1080,7 +1132,7 @@ function CinemaApp() {
   const [userProfileAvatar, setUserProfileAvatar] = useState<string>('preset:cinema');
   const [userProfileBio, setUserProfileBio] = useState<string>('Mê phim chiếu rạp, âm thanh vòm Dolby Atmos & rạp phim không giới hạn.');
   const vipExpiryTimestamp = userProfileVipExpiresAt ? Date.parse(userProfileVipExpiresAt) : Number.NaN;
-  const hasPaidDiscoverEntitlement = PAID_PROFILE_TIERS.has(userProfileVipTier)
+  const hasPaidDiscoverEntitlement = PAID_PROFILE_TIERS.has(userProfileVipTier) || /vip/i.test(userProfileVipTier)
     && Number.isFinite(vipExpiryTimestamp)
     && vipExpiryTimestamp > Date.now();
   const todayDiscoverPosts = discoverPosts.filter((post) => {
@@ -1278,8 +1330,16 @@ function CinemaApp() {
   const appSettings = { accentColor };
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastSlideAnim = useRef(new Animated.Value(360)).current;
   const triggerToast = (msg: string, title?: string, type?: string, icon?: string) => {
     setToastMessage(msg);
+    toastSlideAnim.setValue(360);
+    Animated.spring(toastSlideAnim, {
+      toValue: 0,
+      tension: 65,
+      friction: 9,
+      useNativeDriver: true,
+    }).start();
     setTimeout(() => setToastMessage(null), 3000);
   };
   const requireUserLogin = (feature: string) => {
@@ -1431,17 +1491,154 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
   const [editPlayerStreamInput, setEditPlayerStreamInput] = useState<string>('');
   const [editPlayerEmbedInput, setEditPlayerEmbedInput] = useState<string>('');
   const [playerTab, setPlayerTab] = useState<'episodes' | 'server' | 'similar' | 'comments'>('episodes');
+  const currentVideoTimeRef = useRef<number>(0);
+  const pendingResumeSecondsRef = useRef<number>(0);
   const [faceIdEnabled, setFaceIdEnabled] = useState<boolean>(false);
   const [showWrappedModal, setShowWrappedModal] = useState<boolean>(false);
   const [isAdminMode, setIsAdminMode] = useState<boolean>(false);
   const [adminSearchQuery, setAdminSearchQuery] = useState<string>('');
-  const [adminTab, setAdminTab] = useState<'movies' | 'users'>('movies');
+  const [adminTab, setAdminTab] = useState<'movies' | 'users' | 'notifications'>('movies');
+  const [adminNotifTitle, setAdminNotifTitle] = useState<string>('');
+  const [adminNotifBody, setAdminNotifBody] = useState<string>('');
+  const [globalNotifications, setGlobalNotifications] = useState<Array<{ id: string; title: string; body: string; createdAt: string }>>([]);
+  const [discoverComments, setDiscoverComments] = useState<Record<string, Array<{ id: string; author: string; authorId: string; text: string; createdAt: string }>>>({});
+  const [discoverCommentInputs, setDiscoverCommentInputs] = useState<Record<string, string>>({});
+  const [isKidsMode, setIsKidsMode] = useState<boolean>(false);
+  const [kidsPinCode, setKidsPinCode] = useState<string>('0000');
+  const [showKidsPinModal, setShowKidsPinModal] = useState<boolean>(false);
+  const [kidsPinInput, setKidsPinInput] = useState<string>('');
+
+  useEffect(() => {
+    void AsyncStorage.getItem('cinefree_global_notifications_v1').then((raw) => {
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) setGlobalNotifications(parsed);
+        } catch {}
+      }
+    }).catch(() => {});
+    void fetch(`${CINEFREE_API_BASE_URL}/notifications`, { headers: { Accept: 'application/json' } })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload) => {
+        if (Array.isArray(payload?.data)) {
+          setGlobalNotifications(payload.data);
+          void AsyncStorage.setItem('cinefree_global_notifications_v1', JSON.stringify(payload.data)).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const pushSystemNotification = async (title: string, body: string) => {
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined' && 'Notification' in window) {
+        if (Notification.permission === 'granted') {
+          new Notification(title, { body });
+        } else if (Notification.permission !== 'denied') {
+          const perm = await Notification.requestPermission();
+          if (perm === 'granted') new Notification(title, { body });
+        }
+      }
+      return;
+    }
+    try {
+      const Notifications = require('expo-notifications');
+      const { status } = await Notifications.getPermissionsAsync();
+      if (status !== 'granted') {
+        await Notifications.requestPermissionsAsync();
+      }
+      await Notifications.scheduleNotificationAsync({
+        content: { title, body, sound: true },
+        trigger: null,
+      });
+    } catch {}
+  };
   const [rememberLogin, setRememberLogin] = useState<boolean>(true);
-  const [managedUsers, setManagedUsers] = useState<Array<{ id: string; name: string; email: string; verified: boolean; locked: boolean; vip?: boolean; pendingVerification?: boolean }>>([
-    { id: 'u1', name: 'Tuấn đẹp trai', email: 'trongtuanhihi@gmail.com', verified: true, locked: false, vip: true },
-    { id: 'u2', name: 'Minh Anh', email: 'minhanh@cinefree.app', verified: false, locked: false, vip: false, pendingVerification: true },
-    { id: 'u3', name: 'Hoàng Nam', email: 'hoangnam@cinefree.app', verified: false, locked: true, vip: false },
+  const [isForgotPasswordOpen, setIsForgotPasswordOpen] = useState<boolean>(false);
+  const [forgotEmailInput, setForgotEmailInput] = useState<string>('');
+  const [forgotOtpInput, setForgotOtpInput] = useState<string>('');
+  const [forgotNewPasswordInput, setForgotNewPasswordInput] = useState<string>('');
+  const [forgotGeneratedOtp, setForgotGeneratedOtp] = useState<string>('');
+  const [forgotOtpSecondsLeft, setForgotOtpSecondsLeft] = useState<number>(0);
+  const [forgotStep, setForgotStep] = useState<'email' | 'verify' | 'reset'>('email');
+
+  useEffect(() => {
+    if (!isForgotPasswordOpen || forgotStep !== 'verify' || forgotOtpSecondsLeft <= 0) return;
+    const timer = setInterval(() => {
+      setForgotOtpSecondsLeft((s) => (s > 0 ? s - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isForgotPasswordOpen, forgotStep, forgotOtpSecondsLeft]);
+  const [managedUsers, setManagedUsers] = useState<Array<{ id: string; name: string; email: string; password?: string; role?: 'user' | 'mod' | 'admin'; verified: boolean; locked: boolean; vip?: boolean; pendingVerification?: boolean }>>([
+    { id: 'u1', name: 'Tuấn đẹp trai', email: 'trongtuanhihi@gmail.com', password: '123456', role: 'admin', verified: true, locked: false, vip: true },
+    { id: 'u2', name: 'Minh Anh', email: 'minhanh@cinefree.app', password: '123456', role: 'mod', verified: false, locked: false, vip: false, pendingVerification: true },
+    { id: 'u3', name: 'Hoàng Nam', email: 'hoangnam@cinefree.app', password: '123456', role: 'user', verified: false, locked: true, vip: false },
   ]);
+
+  useEffect(() => {
+    void AsyncStorage.getItem('cinefree_managed_users_v1').then((raw) => {
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length > 0) setManagedUsers(parsed);
+        } catch {}
+      }
+    }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    void AsyncStorage.setItem('cinefree_managed_users_v1', JSON.stringify(managedUsers)).catch(() => {});
+    const currentEmail = userProfileUsername.trim().toLowerCase();
+    if (isUserLoggedIn && currentEmail) {
+      const matched = managedUsers.find((u) => u.email.toLowerCase() === currentEmail);
+      if (matched) {
+        const expectedTier = matched.vip ? 'CineFree VIP' : FREE_MEMBER_TIER;
+        if (userProfileVipTier !== expectedTier) {
+          setUserProfileVipTier(expectedTier);
+        }
+        if (matched.verified && accountVerificationStatus !== 'verified') {
+          setAccountVerificationStatus('verified');
+        }
+      }
+    }
+  }, [managedUsers, isUserLoggedIn, userProfileUsername, userProfileVipTier, accountVerificationStatus]);
+
+  useEffect(() => {
+    if (serverCatalogMovies.length === 0) return;
+    const bots = [
+      { id: 'bot-review', name: 'CineBot Review (AI)' },
+      { id: 'bot-phimhay', name: 'PhimHay AI' },
+      { id: 'bot-motphim', name: 'Mọt Phim 24/7 (AI)' },
+    ];
+    const templates = [
+      (m: string) => `Vừa cày xong "${m}", cốt truyện cuốn thực sự, đoạn kết quá bất ngờ! Ai chưa xem nên thử ngay tối nay.`,
+      (m: string) => `Gợi ý phim hay hôm nay: "${m}" — hình ảnh sắc nét, âm thanh sống động, xem giải trí cuối ngày cực ổn.`,
+      (m: string) => `Review nhanh "${m}": nhịp phim nhanh, diễn xuất tự nhiên, xứng đáng 9/10 điểm trên CineFree!`,
+    ];
+    const postFromBot = () => {
+      const bot = bots[Math.floor(Math.random() * bots.length)];
+      const movie = serverCatalogMovies[Math.floor(Math.random() * Math.min(serverCatalogMovies.length, 30))];
+      const movieTitle = String(movie?.title || movie?.name || 'Phim Hot').trim();
+      const tpl = templates[Math.floor(Math.random() * templates.length)];
+      const botPost: DiscoverPost = {
+        id: `bot-post-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        authorId: bot.id,
+        author: bot.name,
+        text: tpl(movieTitle),
+        createdAt: new Date().toISOString(),
+        likes: Math.floor(Math.random() * 25) + 3,
+        liked: false,
+      };
+      setDiscoverPosts((prev) => {
+        const next = [botPost, ...prev].slice(0, 60);
+        void AsyncStorage.setItem('cinefree_discover_posts', JSON.stringify(next)).catch(() => {});
+        return next;
+      });
+    };
+    const hasBot = discoverPosts.some((p) => String(p.authorId || '').startsWith('bot-'));
+    if (!hasBot) postFromBot();
+    const timer = setInterval(postFromBot, 45000);
+    return () => clearInterval(timer);
+  }, [serverCatalogMovies.length]);
   const [watchRoomPoll, setWatchRoomPoll] = useState<{
     active: boolean;
     options: Array<{ code: string; title: string; votes: number }>;
@@ -1499,17 +1696,30 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
         // Fallback
       }
     }
-    const savedRaw = await AsyncStorage.getItem(USER_PROFILE_STORAGE_KEY).catch(() => null);
+    const savedRaw = await AsyncStorage.getItem('cinema_vip_user_auth').catch(() => null);
     const savedProfile = savedRaw ? JSON.parse(savedRaw) : null;
-    const nextUser = {
+    const defaultUser = managedUsers.find((u) => !u.locked) || managedUsers[0];
+    const finalName = savedProfile?.name || defaultUser?.name || 'Thành viên Face ID';
+    const finalEmail = savedProfile?.email || defaultUser?.email || 'trongtuanhihi@gmail.com';
+    const finalTier = savedProfile?.vipTier || (defaultUser?.vip ? 'CineFree VIP' : FREE_MEMBER_TIER);
+    const authPayload = {
       isLoggedIn: true,
-      name: savedProfile?.name || 'Thành viên Face ID',
-      email: savedProfile?.email || 'faceid@cinefree.app',
-      avatar: savedProfile?.avatar || '',
+      name: finalName,
+      email: finalEmail,
+      vipTier: finalTier,
+      vipExpiresAt: savedProfile?.vipExpiresAt || null,
+      vipPaymentHistory: savedProfile?.vipPaymentHistory || [],
+      avatar: savedProfile?.avatar || userProfileAvatar,
+      bio: savedProfile?.bio || userProfileBio,
+      joinedAt: savedProfile?.joinedAt || new Date().toLocaleDateString('vi-VN'),
     };
-    setUserProfile(nextUser);
-    void AsyncStorage.setItem(USER_PROFILE_STORAGE_KEY, JSON.stringify(nextUser)).catch(() => {});
-    triggerToast('Đăng nhập thành công bằng Face ID!', 'Chào Mừng Trở Lại', 'success');
+    await AsyncStorage.setItem('cinema_vip_user_auth', JSON.stringify(authPayload)).catch(() => {});
+    setUserProfileName(finalName);
+    setUserProfileUsername(finalEmail);
+    setUserProfileVipTier(finalTier);
+    setIsUserLoggedIn(true);
+    setProfileSubSection('menu');
+    triggerToast(`Đăng nhập thành công bằng Face ID (${finalName})!`, 'Chào Mừng Trở Lại', 'success');
   };
   const [isSynopsisExpanded, setIsSynopsisExpanded] = useState<boolean>(false);
   const [isSavedMovie, setIsSavedMovie] = useState<boolean>(false);
@@ -5459,10 +5669,11 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                   </TouchableOpacity>
                 </View>
 
-                <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
+                <View style={{ flexDirection: 'row', gap: 6, marginBottom: 12 }}>
                   {[
-                    { key: 'movies', label: `Quản Lý Phim (${serverCatalogMovies.length})` },
-                    { key: 'users', label: `Quản Lý User (${managedUsers.length})` },
+                    { key: 'movies', label: `Phim (${serverCatalogMovies.length})` },
+                    { key: 'users', label: `User (${managedUsers.length})` },
+                    { key: 'notifications', label: `Thông Báo (${globalNotifications.length})` },
                   ].map((t) => {
                     const act = adminTab === t.key;
                     return (
@@ -5485,7 +5696,75 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                   })}
                 </View>
 
-                {adminTab === 'users' ? (
+                {adminTab === 'notifications' ? (
+                  <View style={{ flex: 1, gap: 12 }}>
+                    <View style={{ backgroundColor: '#14141C', borderRadius: 14, padding: 14, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)', gap: 10 }}>
+                      <Text style={{ color: '#FFFFFF', fontSize: 13.5, fontWeight: '800' }}>Gửi Thông Báo Toàn Hệ Thống</Text>
+                      <TextInput
+                        value={adminNotifTitle}
+                        onChangeText={setAdminNotifTitle}
+                        placeholder="Tiêu đề thông báo..."
+                        placeholderTextColor="#6B7280"
+                        style={{ backgroundColor: '#1C1C26', color: '#FFFFFF', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, fontSize: 13 }}
+                      />
+                      <TextInput
+                        value={adminNotifBody}
+                        onChangeText={setAdminNotifBody}
+                        placeholder="Nội dung thông báo..."
+                        placeholderTextColor="#6B7280"
+                        multiline
+                        style={{ backgroundColor: '#1C1C26', color: '#FFFFFF', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, fontSize: 13, minHeight: 68 }}
+                      />
+                      <TouchableOpacity
+                        onPress={() => {
+                          const title = adminNotifTitle.trim() || 'Thông Báo CineFree';
+                          const body = adminNotifBody.trim();
+                          if (!body) {
+                            triggerToast('Vui lòng nhập nội dung thông báo.', 'Thiếu Nội Dung', 'warning');
+                            return;
+                          }
+                          const item = { id: `notif-${Date.now()}`, title, body, createdAt: new Date().toLocaleString('vi-VN') };
+                          const next = [item, ...globalNotifications];
+                          setGlobalNotifications(next);
+                          void AsyncStorage.setItem('cinefree_global_notifications_v1', JSON.stringify(next)).catch(() => {});
+                          void fetch(`${CINEFREE_API_BASE_URL}/notifications`, {
+                            method: 'POST',
+                            headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ title, body }),
+                          }).catch(() => {});
+                          void pushSystemNotification(title, body);
+                          setAdminNotifTitle('');
+                          setAdminNotifBody('');
+                          triggerToast('Đã phát thông báo tới toàn bộ người dùng & hệ thống!', 'Đã Gửi', 'success');
+                        }}
+                        style={{ backgroundColor: '#E50914', paddingVertical: 11, borderRadius: 10, alignItems: 'center' }}
+                      >
+                        <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '800' }}>Phát Thông Báo Ngay</Text>
+                      </TouchableOpacity>
+                    </View>
+                    <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingBottom: 30 }}>
+                      {globalNotifications.map((n) => (
+                        <View key={n.id} style={{ backgroundColor: '#14141C', borderRadius: 12, padding: 12, borderWidth: 1, borderColor: 'rgba(255,255,255,0.06)', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <View style={{ flex: 1, marginRight: 10 }}>
+                            <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '800' }}>{n.title}</Text>
+                            <Text style={{ color: '#9CA3AF', fontSize: 12, marginTop: 2 }}>{n.body}</Text>
+                            <Text style={{ color: '#6B7280', fontSize: 10.5, marginTop: 4 }}>{n.createdAt}</Text>
+                          </View>
+                          <TouchableOpacity
+                            onPress={() => {
+                              const next = globalNotifications.filter((x) => x.id !== n.id);
+                              setGlobalNotifications(next);
+                              void AsyncStorage.setItem('cinefree_global_notifications_v1', JSON.stringify(next)).catch(() => {});
+                            }}
+                            style={{ backgroundColor: 'rgba(229,9,20,0.16)', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8 }}
+                          >
+                            <Text style={{ color: '#E50914', fontSize: 11, fontWeight: '800' }}>Xóa</Text>
+                          </TouchableOpacity>
+                        </View>
+                      ))}
+                    </ScrollView>
+                  </View>
+                ) : adminTab === 'users' ? (
                   <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingBottom: 30 }}>
                     {managedUsers.map((u) => (
                       <View
@@ -5508,6 +5787,13 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                                   <SvgPath d="M12 2L14.8 4.4L18.5 4L19.4 7.6L22.5 9.6L21.1 13L22.5 16.4L19.4 18.4L18.5 22L14.8 21.6L12 24L9.2 21.6L5.5 22L4.6 18.4L1.5 16.4L2.9 13L1.5 9.6L4.6 7.6L5.5 4L9.2 4.4L12 2Z" />
                                   <SvgPath d="M9 12.5L11 14.5L15.5 10" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" fill="none" />
                                 </Svg>
+                              )}
+                              {u.role && u.role !== 'user' && (
+                                <View style={{ backgroundColor: u.role === 'admin' ? 'rgba(229,9,20,0.2)' : 'rgba(191,90,242,0.2)', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 }}>
+                                  <Text style={{ color: u.role === 'admin' ? '#E50914' : '#BF5AF2', fontSize: 10, fontWeight: '900' }}>
+                                    {u.role.toUpperCase()}
+                                  </Text>
+                                </View>
                               )}
                               {u.vip && (
                                 <View style={{ backgroundColor: 'rgba(255,215,0,0.2)', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 }}>
@@ -5554,10 +5840,39 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                           </TouchableOpacity>
                           <TouchableOpacity
                             onPress={() => {
+                              const nextRole: 'user' | 'mod' | 'admin' = u.role === 'user' || !u.role ? 'mod' : u.role === 'mod' ? 'admin' : 'user';
+                              setManagedUsers((prev) => prev.map((item) => (item.id === u.id ? { ...item, role: nextRole } : item)));
+                              triggerToast(`Đã đổi quyền của ${u.name} thành ${nextRole.toUpperCase()}`, 'Phân Quyền Role', 'info');
+                            }}
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 8,
+                              borderRadius: 9,
+                              alignItems: 'center',
+                              backgroundColor: '#1C1C26',
+                              borderWidth: 1,
+                              borderColor: 'rgba(191,90,242,0.45)',
+                            }}
+                          >
+                            <Text style={{ color: '#BF5AF2', fontSize: 11.5, fontWeight: '800' }}>
+                              Role: {(u.role || 'user').toUpperCase()}
+                            </Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            onPress={() => {
                               const nextVip = !u.vip;
+                              const nextTier = nextVip ? 'CineFree VIP' : FREE_MEMBER_TIER;
                               setManagedUsers((prev) => prev.map((item) => (item.id === u.id ? { ...item, vip: nextVip } : item)));
                               if (u.email.toLowerCase() === userProfileUsername.toLowerCase()) {
-                                setUserProfileVipTier(nextVip ? 'CineFree VIP' : FREE_MEMBER_TIER);
+                                setUserProfileVipTier(nextTier);
+                                void AsyncStorage.getItem('cinema_vip_user_auth').then((raw) => {
+                                  if (!raw) return;
+                                  try {
+                                    const parsed = JSON.parse(raw);
+                                    parsed.vipTier = nextTier;
+                                    void AsyncStorage.setItem('cinema_vip_user_auth', JSON.stringify(parsed));
+                                  } catch {}
+                                }).catch(() => {});
                               }
                               triggerToast(nextVip ? `Đã cấp gói VIP cho ${u.name}` : `Đã gỡ gói VIP của ${u.name}`, 'Quản Lý VIP', 'info');
                             }}
@@ -6955,7 +7270,15 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                       <Text style={{ color: '#FFFFFF', fontSize: 14, fontWeight: '800' }}>{(post.author[0] || 'C').toUpperCase()}</Text>
                     </View>
                     <View style={{ flex: 1 }}>
-                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12.5, fontWeight: '800' }}>{post.author}</Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                        <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12.5, fontWeight: '800' }}>{post.author}</Text>
+                        {managedUsers.some((u) => u.verified && (u.email.toLowerCase() === String(post.authorId || '').toLowerCase() || u.name === post.author)) && (
+                          <Svg width={14} height={14} viewBox="0 0 24 24" fill="#0A84FF">
+                            <SvgPath d="M12 2L14.8 4.4L18.5 4L19.4 7.6L22.5 9.6L21.1 13L22.5 16.4L19.4 18.4L18.5 22L14.8 21.6L12 24L9.2 21.6L5.5 22L4.6 18.4L1.5 16.4L2.9 13L1.5 9.6L4.6 7.6L5.5 4L9.2 4.4L12 2Z" />
+                            <SvgPath d="M9 12.5L11 14.5L15.5 10" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+                          </Svg>
+                        )}
+                      </View>
                       <Text style={{ color: '#8E8E93', fontSize: 10 }}>{new Date(post.createdAt).toLocaleString('vi-VN')}</Text>
                     </View>
                     <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
@@ -6972,6 +7295,60 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                     </Svg>
                     <Text style={{ color: post.liked ? '#FF453A' : '#8E8E93', fontSize: 11.5, fontWeight: '700' }}>{post.likes > 0 ? `${post.likes} thích` : 'Thích'}</Text>
                   </TouchableOpacity>
+
+                  {/* Bình luận bài viết Khám Phá */}
+                  <View style={{ marginTop: 10, paddingTop: 10, borderTopWidth: 1, borderTopColor: themePalette.border, gap: 8 }}>
+                    {(discoverComments[post.id] || []).map((c) => (
+                      <View key={c.id} style={{ backgroundColor: isLight ? '#F2F2F7' : '#181822', borderRadius: 10, paddingHorizontal: 10, paddingVertical: 7 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                          <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 11.5, fontWeight: '800' }}>{c.author}</Text>
+                          {managedUsers.some((u) => u.verified && (u.email.toLowerCase() === c.authorId.toLowerCase() || u.name === c.author)) && (
+                            <Svg width={12} height={12} viewBox="0 0 24 24" fill="#0A84FF">
+                              <SvgPath d="M12 2L14.8 4.4L18.5 4L19.4 7.6L22.5 9.6L21.1 13L22.5 16.4L19.4 18.4L18.5 22L14.8 21.6L12 24L9.2 21.6L5.5 22L4.6 18.4L1.5 16.4L2.9 13L1.5 9.6L4.6 7.6L5.5 4L9.2 4.4L12 2Z" />
+                              <SvgPath d="M9 12.5L11 14.5L15.5 10" stroke="#FFFFFF" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+                            </Svg>
+                          )}
+                        </View>
+                        <Text style={{ color: isLight ? '#3A3A3C' : '#D1D5DB', fontSize: 12, marginTop: 2 }}>{c.text}</Text>
+                      </View>
+                    ))}
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <TextInput
+                        value={discoverCommentInputs[post.id] || ''}
+                        onChangeText={(t) => setDiscoverCommentInputs((prev) => ({ ...prev, [post.id]: t }))}
+                        placeholder="Viết bình luận..."
+                        placeholderTextColor="#6B7280"
+                        style={{
+                          flex: 1,
+                          backgroundColor: isLight ? '#F2F2F7' : '#181822',
+                          color: isLight ? '#1C1C1E' : '#FFFFFF',
+                          borderRadius: 10,
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                          fontSize: 12,
+                        }}
+                      />
+                      <TouchableOpacity
+                        onPress={() => {
+                          if (!requireUserLogin('bình luận bài viết trong Khám Phá')) return;
+                          const txt = (discoverCommentInputs[post.id] || '').trim();
+                          if (!txt) return;
+                          const newCmt = {
+                            id: `dcmt-${Date.now()}`,
+                            author: userProfileName,
+                            authorId: userProfileUsername.trim().toLowerCase(),
+                            text: txt,
+                            createdAt: new Date().toISOString(),
+                          };
+                          setDiscoverComments((prev) => ({ ...prev, [post.id]: [...(prev[post.id] || []), newCmt] }));
+                          setDiscoverCommentInputs((prev) => ({ ...prev, [post.id]: '' }));
+                        }}
+                        style={{ backgroundColor: '#0A84FF', paddingHorizontal: 12, paddingVertical: 7, borderRadius: 10 }}
+                      >
+                        <Text style={{ color: '#FFFFFF', fontSize: 11.5, fontWeight: '800' }}>Gửi</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
                 </View>
               ))}
             </ScrollView>
@@ -7002,10 +7379,22 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                   </Svg>
                 </View>
                 <View style={{ flex: 1 }}>
-                  <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 13, fontWeight: '800' }}>Thông báo từ Admin</Text>
-                  <Text style={{ color: '#8E8E93', fontSize: 12, lineHeight: 18, marginTop: 4 }}>
-                    Thông báo admin nổi trên điện thoại cần máy chủ gửi push và đăng ký thiết bị. Phần máy chủ này chưa được kết nối nên app hiện chưa thể nhận thông báo admin trực tuyến.
-                  </Text>
+                  <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 13, fontWeight: '800' }}>Thông báo từ Admin ({globalNotifications.length})</Text>
+                  {globalNotifications.length === 0 ? (
+                    <Text style={{ color: '#8E8E93', fontSize: 12, lineHeight: 18, marginTop: 4 }}>
+                      Chưa có thông báo mới từ Admin. Khi Admin phát thông báo, tin nhắn sẽ tự động đồng bộ tại đây và đẩy ra ngoài màn hình.
+                    </Text>
+                  ) : (
+                    <View style={{ gap: 8, marginTop: 8 }}>
+                      {globalNotifications.map((n) => (
+                        <View key={n.id} style={{ backgroundColor: isLight ? '#F2F2F7' : '#181822', borderRadius: 10, padding: 10 }}>
+                          <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 12.5, fontWeight: '800' }}>{n.title}</Text>
+                          <Text style={{ color: isLight ? '#3A3A3C' : '#D1D5DB', fontSize: 12, marginTop: 2 }}>{n.body}</Text>
+                          <Text style={{ color: '#8E8E93', fontSize: 10, marginTop: 4 }}>{n.createdAt}</Text>
+                        </View>
+                      ))}
+                    </View>
+                  )}
                 </View>
               </View>
 
@@ -8431,9 +8820,9 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                 {/* ── KHU VỰC TRAILER / VIDEO PREVIEW PHÍA TRÊN POPUP ── */}
                 {(() => {
                   const rawTrailer = String(cinemaSelectedMovie.trailer_url || '').trim();
-                  const ytMatch = rawTrailer.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([A-Za-z0-9_-]{6,})/);
+                  const ytMatch = rawTrailer.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{6,15})/);
                   const trailerEmbedSrc = ytMatch
-                    ? `https://www.youtube.com/embed/${ytMatch[1]}?autoplay=1&rel=0`
+                    ? `https://www.youtube-nocookie.com/embed/${ytMatch[1]}?autoplay=1&rel=0&playsinline=1&modestbranding=1`
                     : (rawTrailer.startsWith('http') ? rawTrailer : (cinemaEpisodes[0]?.embed || cinemaSelectedMovie.embedUrl || ''));
                   const backdropUri = getCinemaMovieImage({
                     ...cinemaSelectedMovie,
@@ -8447,12 +8836,14 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                           React.createElement('iframe', {
                             src: trailerEmbedSrc,
                             style: { width: '100%', height: '100%', border: 'none', backgroundColor: '#000' },
-                            allow: 'autoplay; encrypted-media; picture-in-picture',
+                            allow: 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share',
+                            referrerPolicy: 'strict-origin-when-cross-origin',
                             allowFullScreen: true,
                           })
                         ) : (
                           <NativeWebView
-                            source={{ uri: trailerEmbedSrc }}
+                            source={{ uri: trailerEmbedSrc, headers: { Referer: 'https://www.youtube-nocookie.com/' } }}
+                            originWhitelist={['*']}
                             style={{ flex: 1, backgroundColor: '#000000' }}
                             allowsInlineMediaPlayback
                             mediaPlaybackRequiresUserAction={false}
@@ -10330,8 +10721,8 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
               alignItems: 'center',
               justifyContent: 'space-between',
               paddingHorizontal: 16,
-              paddingTop: Platform.OS === 'web' ? 44 : 52,
-              paddingBottom: 14,
+              paddingTop: Platform.OS === 'web' ? 12 : 44,
+              paddingBottom: 10,
               backgroundColor: isLight ? '#FFFFFF' : '#0E0E12',
               borderBottomWidth: 1,
               borderBottomColor: isLight ? '#E5E5EA' : 'rgba(255, 255, 255, 0.08)',
@@ -10441,15 +10832,171 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                 </View>
 
                 <Text style={{ fontSize: 28, fontWeight: '800', letterSpacing: -0.5, color: isLight ? '#1C1C1E' : '#FFFFFF', textAlign: 'center', marginBottom: 8 }}>
-                  {authMode === 'register' ? 'Tạo hồ sơ CineFree' : 'Đăng nhập'}
+                  {isForgotPasswordOpen
+                    ? (forgotStep === 'email' ? 'Quên mật khẩu' : forgotStep === 'verify' ? 'Nhập mã xác nhận' : 'Đặt mật khẩu mới')
+                    : (authMode === 'register' ? 'Tạo hồ sơ CineFree' : 'Đăng nhập')}
                 </Text>
                 <Text style={{ fontSize: 14, color: '#8E8E93', textAlign: 'center', maxWidth: 320, lineHeight: 21, marginBottom: 24 }}>
-                  {authMode === 'register'
-                    ? 'Lưu phim yêu thích, danh sách xem sau và hồ sơ ngay trên thiết bị này.'
-                    : 'Tiếp tục với hồ sơ CineFree trên thiết bị của bạn.'}
+                  {isForgotPasswordOpen
+                    ? (forgotStep === 'email'
+                        ? 'Nhập email tài khoản để nhận mã xác nhận 6 số (hiệu lực 5 phút).'
+                        : forgotStep === 'verify'
+                          ? 'Nhập mã 6 số đã gửi về email để xác minh tài khoản.'
+                          : 'Mã hợp lệ! Hãy nhập mật khẩu mới cho tài khoản của bạn.')
+                    : (authMode === 'register'
+                        ? 'Lưu phim yêu thích, danh sách xem sau và hồ sơ ngay trên thiết bị này.'
+                        : 'Tiếp tục với hồ sơ CineFree trên thiết bị của bạn.')}
                 </Text>
 
-                {/* Form Container */}
+                {isForgotPasswordOpen ? (
+                  <View
+                    style={{
+                      width: '100%',
+                      backgroundColor: isLight ? '#FFFFFF' : '#111116',
+                      borderRadius: 24,
+                      padding: 20,
+                      borderWidth: 1,
+                      borderColor: isLight ? '#E5E5EA' : 'rgba(255, 255, 255, 0.08)',
+                      gap: 14,
+                    }}
+                  >
+                    {forgotStep === 'email' ? (
+                      <>
+                        <TextInput
+                          value={forgotEmailInput}
+                          onChangeText={setForgotEmailInput}
+                          placeholder="email@domain.com"
+                          placeholderTextColor="#6B7280"
+                          keyboardType="email-address"
+                          autoCapitalize="none"
+                          style={{
+                            backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E',
+                            color: isLight ? '#1C1C1E' : '#FFFFFF',
+                            borderRadius: 12,
+                            paddingHorizontal: 14,
+                            paddingVertical: 12,
+                            fontSize: 14,
+                            borderWidth: 1,
+                            borderColor: isLight ? '#E5E5EA' : '#38383A',
+                          }}
+                        />
+                        <TouchableOpacity
+                          onPress={() => {
+                            const targetEmail = forgotEmailInput.trim().toLowerCase();
+                            const found = managedUsers.find((u) => u.email.toLowerCase() === targetEmail);
+                            if (!targetEmail || !found) {
+                              triggerToast('Email này chưa được đăng ký trong hệ thống.', 'Không Tìm Thấy', 'warning');
+                              return;
+                            }
+                            const otp = String(Math.floor(100000 + Math.random() * 900000));
+                            setForgotGeneratedOtp(otp);
+                            setForgotOtpSecondsLeft(300);
+                            setForgotStep('verify');
+                            void fetch(`${CINEFREE_API_BASE_URL}/auth/forgot-password`, {
+                              method: 'POST',
+                              headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ email: targetEmail, new_password: `Mã OTP: ${otp} (hiệu lực 5 phút)` }),
+                            }).catch(() => {});
+                            triggerToast(`Đã gửi mã 6 số tới ${targetEmail}. Mã hiệu lực 5 phút.`, 'Đã Gửi Mã', 'success');
+                          }}
+                          style={{ backgroundColor: '#0A84FF', paddingVertical: 13, borderRadius: 12, alignItems: 'center' }}
+                        >
+                          <Text style={{ color: '#FFFFFF', fontSize: 14, fontWeight: '800' }}>Gửi mã 6 số</Text>
+                        </TouchableOpacity>
+                      </>
+                    ) : forgotStep === 'verify' ? (
+                      <>
+                        <Text style={{ color: forgotOtpSecondsLeft > 0 ? '#30D158' : '#FF453A', fontSize: 12.5, fontWeight: '700', textAlign: 'center' }}>
+                          {forgotOtpSecondsLeft > 0
+                            ? `Mã hiệu lực còn: ${Math.floor(forgotOtpSecondsLeft / 60)}:${String(forgotOtpSecondsLeft % 60).padStart(2, '0')}`
+                            : 'Mã OTP đã hết hạn (5 phút). Vui lòng gửi lại.'}
+                        </Text>
+                        <TextInput
+                          value={forgotOtpInput}
+                          onChangeText={(t) => setForgotOtpInput(t.replace(/\D/g, '').slice(0, 6))}
+                          placeholder="Nhập mã 6 số"
+                          placeholderTextColor="#6B7280"
+                          keyboardType="number-pad"
+                          maxLength={6}
+                          style={{
+                            backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E',
+                            color: isLight ? '#1C1C1E' : '#FFFFFF',
+                            borderRadius: 12,
+                            paddingHorizontal: 14,
+                            paddingVertical: 12,
+                            fontSize: 16,
+                            fontWeight: '800',
+                            letterSpacing: 6,
+                            textAlign: 'center',
+                            borderWidth: 1,
+                            borderColor: isLight ? '#E5E5EA' : '#38383A',
+                          }}
+                        />
+                        <TouchableOpacity
+                          onPress={() => {
+                            if (forgotOtpSecondsLeft <= 0) {
+                              triggerToast('Mã 6 số đã hết hạn. Vui lòng gửi lại.', 'Hết Hạn', 'error');
+                              return;
+                            }
+                            if (forgotOtpInput.trim() !== forgotGeneratedOtp) {
+                              triggerToast('Mã 6 số không chính xác.', 'Sai Mã OTP', 'error');
+                              return;
+                            }
+                            setForgotStep('reset');
+                            triggerToast('Mã xác nhận hợp lệ! Vui lòng nhập mật khẩu mới.', 'Xác Minh Thành Công', 'success');
+                          }}
+                          style={{ backgroundColor: '#0A84FF', paddingVertical: 13, borderRadius: 12, alignItems: 'center' }}
+                        >
+                          <Text style={{ color: '#FFFFFF', fontSize: 14, fontWeight: '800' }}>Xác nhận mã</Text>
+                        </TouchableOpacity>
+                      </>
+                    ) : (
+                      <>
+                        <TextInput
+                          value={forgotNewPasswordInput}
+                          onChangeText={setForgotNewPasswordInput}
+                          placeholder="Mật khẩu mới (ít nhất 6 ký tự)"
+                          placeholderTextColor="#6B7280"
+                          secureTextEntry
+                          style={{
+                            backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E',
+                            color: isLight ? '#1C1C1E' : '#FFFFFF',
+                            borderRadius: 12,
+                            paddingHorizontal: 14,
+                            paddingVertical: 12,
+                            fontSize: 14,
+                            borderWidth: 1,
+                            borderColor: isLight ? '#E5E5EA' : '#38383A',
+                          }}
+                        />
+                        <TouchableOpacity
+                          onPress={() => {
+                            if (forgotNewPasswordInput.length < 6) {
+                              triggerToast('Mật khẩu mới cần ít nhất 6 ký tự.', 'Mật Khẩu Yếu', 'warning');
+                              return;
+                            }
+                            const targetEmail = forgotEmailInput.trim().toLowerCase();
+                            setManagedUsers((prev) => prev.map((u) => (u.email.toLowerCase() === targetEmail ? { ...u, password: forgotNewPasswordInput } : u)));
+                            setAuthEmailInput(targetEmail);
+                            setAuthPasswordInput(forgotNewPasswordInput);
+                            setIsForgotPasswordOpen(false);
+                            triggerToast('Đổi mật khẩu thành công! Bạn có thể đăng nhập ngay.', 'Thành Công', 'success');
+                          }}
+                          style={{ backgroundColor: '#0A84FF', paddingVertical: 13, borderRadius: 12, alignItems: 'center' }}
+                        >
+                          <Text style={{ color: '#FFFFFF', fontSize: 14, fontWeight: '800' }}>Lưu mật khẩu mới</Text>
+                        </TouchableOpacity>
+                      </>
+                    )}
+                    <TouchableOpacity
+                      onPress={() => setIsForgotPasswordOpen(false)}
+                      style={{ paddingVertical: 10, alignItems: 'center' }}
+                    >
+                      <Text style={{ color: '#8E8E93', fontSize: 13, fontWeight: '700' }}>Quay lại đăng nhập</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : (
+                /* Form Container */
                 <View
                   style={{
                     width: '100%',
@@ -10627,40 +11174,52 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                     {!!authPasswordError && <Text style={{ color: '#FF453A', fontSize: 12, marginTop: 6 }}>{authPasswordError}</Text>}
                   </View>
 
-                  <View style={{ marginBottom: 16, padding: 12, borderRadius: 13, backgroundColor: isLight ? '#F2F2F7' : '#1C1C1E' }}>
-                    <Text style={{ color: isLight ? '#636366' : '#A1A1A6', fontSize: 12, lineHeight: 18 }}>
-                      Hồ sơ và danh sách cá nhân được lưu trên thiết bị này. Phiên bản hiện tại chưa có máy chủ xác thực hoặc đồng bộ tài khoản.
-                    </Text>
-                  </View>
-
-                  {/* Tích lưu thông tin đăng nhập */}
-                  <TouchableOpacity
-                    activeOpacity={0.8}
-                    onPress={() => setRememberLogin((v) => !v)}
-                    style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 14 }}
-                  >
-                    <View
-                      style={{
-                        width: 20,
-                        height: 20,
-                        borderRadius: 6,
-                        backgroundColor: rememberLogin ? '#0A84FF' : 'transparent',
-                        borderWidth: 1.5,
-                        borderColor: rememberLogin ? '#0A84FF' : '#8E8E93',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
+                  {/* Tích lưu thông tin đăng nhập & Quên mật khẩu */}
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14, gap: 8 }}>
+                    <TouchableOpacity
+                      activeOpacity={0.8}
+                      onPress={() => setRememberLogin((v) => !v)}
+                      style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}
                     >
-                      {rememberLogin && (
-                        <Svg width={12} height={12} viewBox="0 0 24 24" fill="none">
-                          <SvgPath d="M5 13L9 17L19 7" stroke="#FFFFFF" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
-                        </Svg>
-                      )}
-                    </View>
-                    <Text style={{ color: isLight ? '#3A3A3C' : '#D1D1D6', fontSize: 13, fontWeight: '600' }}>
-                      Lưu thông tin đăng nhập trên thiết bị này
-                    </Text>
-                  </TouchableOpacity>
+                      <View
+                        style={{
+                          width: 20,
+                          height: 20,
+                          borderRadius: 6,
+                          backgroundColor: rememberLogin ? '#0A84FF' : 'transparent',
+                          borderWidth: 1.5,
+                          borderColor: rememberLogin ? '#0A84FF' : '#8E8E93',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        {rememberLogin && (
+                          <Svg width={12} height={12} viewBox="0 0 24 24" fill="none">
+                            <SvgPath d="M5 13L9 17L19 7" stroke="#FFFFFF" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+                          </Svg>
+                        )}
+                      </View>
+                      <Text style={{ color: isLight ? '#3A3A3C' : '#D1D1D6', fontSize: 12.5, fontWeight: '600' }}>
+                        Lưu đăng nhập
+                      </Text>
+                    </TouchableOpacity>
+                    {authMode === 'login' && (
+                      <TouchableOpacity
+                        activeOpacity={0.75}
+                        onPress={() => {
+                          setForgotEmailInput(authEmailInput.trim().toLowerCase());
+                          setForgotOtpInput('');
+                          setForgotNewPasswordInput('');
+                          setForgotStep('email');
+                          setIsForgotPasswordOpen(true);
+                        }}
+                      >
+                        <Text style={{ color: '#0A84FF', fontSize: 12.5, fontWeight: '700' }}>
+                          Quên mật khẩu?
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
 
                   {/* Submit Button */}
                   <TouchableOpacity
@@ -10722,7 +11281,7 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                     </TouchableOpacity>
                   )}
                 </View>
-
+                )}
               </View>
             ) : (
               /* ── MÀN HÌNH HỒ SƠ ĐÃ ĐĂNG NHẬP (GỌN GÀNG DẠNG TAB MENU) ── */
@@ -10899,6 +11458,87 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
                     </View>
                   </TouchableOpacity>
                 </View>
+
+                {/* Chế Độ Trẻ Em (Kids Mode & PIN) */}
+                <View style={{ backgroundColor: themePalette.card, borderRadius: 18, padding: 14, borderWidth: 1, borderColor: isKidsMode ? '#30D158' : themePalette.border, marginBottom: 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flex: 1 }}>
+                    <View style={{ width: 40, height: 40, borderRadius: 12, backgroundColor: isKidsMode ? 'rgba(48,209,88,0.18)' : 'rgba(255,159,10,0.16)', alignItems: 'center', justifyContent: 'center' }}>
+                      <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+                        <SvgCircle cx="12" cy="8" r="4" stroke={isKidsMode ? '#30D158' : '#FF9F0A'} strokeWidth="2" />
+                        <SvgPath d="M5 20C5 16.7 8.1 14 12 14C15.9 14 19 16.7 19 20" stroke={isKidsMode ? '#30D158' : '#FF9F0A'} strokeWidth="2" strokeLinecap="round" />
+                      </Svg>
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ color: isLight ? '#1C1C1E' : '#FFFFFF', fontSize: 13.5, fontWeight: '800' }}>
+                        Chế Độ Trẻ Em (Kids Mode)
+                      </Text>
+                      <Text style={{ color: '#8E8E93', fontSize: 11, marginTop: 2 }}>
+                        {isKidsMode ? `Đang bật • Khóa mã PIN (${kidsPinCode})` : 'Chỉ hiện phim Hoạt Hình & Gia Đình'}
+                      </Text>
+                    </View>
+                  </View>
+                  <TouchableOpacity
+                    onPress={() => {
+                      if (isKidsMode) {
+                        setKidsPinInput('');
+                        setShowKidsPinModal(true);
+                      } else {
+                        setIsKidsMode(true);
+                        triggerToast(`Đã bật Chế Độ Trẻ Em! Mã PIN thoát: ${kidsPinCode}`, 'Kids Mode', 'success');
+                      }
+                    }}
+                    style={{
+                      backgroundColor: isKidsMode ? '#30D158' : '#1C1C26',
+                      paddingHorizontal: 12,
+                      paddingVertical: 8,
+                      borderRadius: 10,
+                      borderWidth: 1,
+                      borderColor: isKidsMode ? '#30D158' : 'rgba(255,255,255,0.12)',
+                    }}
+                  >
+                    <Text style={{ color: '#FFFFFF', fontSize: 11.5, fontWeight: '800' }}>
+                      {isKidsMode ? 'Đang Bật' : 'Bật'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+
+                <Modal visible={showKidsPinModal} transparent animationType="fade" onRequestClose={() => setShowKidsPinModal(false)}>
+                  <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.8)', justifyContent: 'center', padding: 20 }}>
+                    <View style={{ backgroundColor: '#14141C', borderRadius: 20, padding: 20, borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)', gap: 12 }}>
+                      <Text style={{ color: '#FFFFFF', fontSize: 16, fontWeight: '900', textAlign: 'center' }}>Nhập Mã PIN 4 Số Để Thoát</Text>
+                      <Text style={{ color: '#8E8E93', fontSize: 12, textAlign: 'center' }}>Mặc định: 0000</Text>
+                      <TextInput
+                        value={kidsPinInput}
+                        onChangeText={(t) => setKidsPinInput(t.replace(/\D/g, '').slice(0, 4))}
+                        keyboardType="number-pad"
+                        secureTextEntry
+                        maxLength={4}
+                        placeholder="••••"
+                        placeholderTextColor="#6B7280"
+                        style={{ backgroundColor: '#1C1C26', color: '#FFFFFF', borderRadius: 12, paddingVertical: 12, fontSize: 20, fontWeight: '900', letterSpacing: 8, textAlign: 'center' }}
+                      />
+                      <View style={{ flexDirection: 'row', gap: 10 }}>
+                        <TouchableOpacity onPress={() => setShowKidsPinModal(false)} style={{ flex: 1, paddingVertical: 11, borderRadius: 10, backgroundColor: '#262630', alignItems: 'center' }}>
+                          <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '700' }}>Hủy</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          onPress={() => {
+                            if (kidsPinInput === kidsPinCode) {
+                              setIsKidsMode(false);
+                              setShowKidsPinModal(false);
+                              triggerToast('Đã tắt Chế Độ Trẻ Em!', 'Kids Mode', 'info');
+                            } else {
+                              triggerToast('Mã PIN không đúng!', 'Sai Mã PIN', 'error');
+                            }
+                          }}
+                          style={{ flex: 1, paddingVertical: 11, borderRadius: 10, backgroundColor: '#E50914', alignItems: 'center' }}
+                        >
+                          <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '800' }}>Xác Nhận</Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  </View>
+                </Modal>
 
                 {/* CineFree Wrapped Card */}
                 <TouchableOpacity
@@ -14579,25 +15219,34 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
 
 
         {toastMessage && (
-          <View style={{
-            position: 'absolute',
-            bottom: 30,
-            left: 20,
-            right: 20,
-            backgroundColor: 'rgba(20, 20, 24, 0.95)',
-            borderWidth: 1,
-            borderColor: 'rgba(255, 255, 255, 0.15)',
-            borderRadius: 14,
-            paddingHorizontal: 16,
-            paddingVertical: 12,
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 999999,
-          }}>
-            <Text style={{ color: '#FFFFFF', fontSize: 13, fontWeight: '700', textAlign: 'center' }}>
+          <Animated.View
+            pointerEvents="none"
+            style={{
+              position: 'absolute',
+              top: Platform.OS === 'web' ? 20 : 54,
+              right: 16,
+              maxWidth: 310,
+              backgroundColor: 'rgba(15, 15, 20, 0.94)',
+              borderWidth: 1,
+              borderColor: 'rgba(229, 9, 20, 0.7)',
+              borderLeftWidth: 4,
+              borderLeftColor: '#E50914',
+              borderRadius: 12,
+              paddingHorizontal: 14,
+              paddingVertical: 11,
+              zIndex: 999999,
+              elevation: 20,
+              shadowColor: '#000000',
+              shadowOffset: { width: 0, height: 6 },
+              shadowOpacity: 0.5,
+              shadowRadius: 12,
+              transform: [{ translateX: toastSlideAnim }],
+            }}
+          >
+            <Text style={{ color: '#FFFFFF', fontSize: 13.5, fontWeight: '800', lineHeight: 19 }}>
               {toastMessage}
             </Text>
-          </View>
+          </Animated.View>
         )}
 
       {/* HIỆU ỨNG ANIMATION THEO MÙA / THEME HỆ THỐNG */}

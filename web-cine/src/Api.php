@@ -72,7 +72,131 @@ function handle_api_request(string $method, string $path): void
     if ($method === 'GET' && preg_match('#^/api/v1/movies/([a-z0-9][a-z0-9-]{0,179})$#', $path, $matches) === 1) {
         api_get_movie($matches[1]);
     }
+    if ($method === 'DELETE' && preg_match('#^/api/v1/movies/([a-z0-9][a-z0-9-]{0,179})$#', $path, $matches) === 1) {
+        $stmt = db()->prepare('DELETE FROM movies WHERE slug = :slug');
+        $stmt->execute(['slug' => $matches[1]]);
+        json_response(['data' => ['deleted' => $stmt->rowCount() > 0, 'slug' => $matches[1]]]);
+    }
+    if ($method === 'POST' && $path === '/api/v1/auth/send-welcome-email') {
+        $input = json_body();
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
+        $name = htmlspecialchars(trim((string) ($input['name'] ?? 'Thành viên CineFree')), ENT_QUOTES, 'UTF-8');
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            api_error('invalid_email', 'Email không hợp lệ.', 422);
+        }
+        $subject = 'Chào mừng bạn đến với CineFree!';
+        $body = cinefree_email_template(
+            'Chào mừng đến với CineFree!',
+            "Xin chào <strong>{$name}</strong>,",
+            'Tài khoản CineFree của bạn đã được tạo thành công. Hàng ngàn bộ phim chiếu rạp, phim bộ mới nhất cùng tính năng Watch Party đang chờ bạn khám phá.',
+            $email,
+            'Tài khoản đã sẵn sàng'
+        );
+        $sent = send_gmail_smtp($email, $subject, $body);
+        json_response(['data' => ['sent' => $sent, 'email' => $email]]);
+    }
+    if ($method === 'POST' && $path === '/api/v1/auth/forgot-password') {
+        $input = json_body();
+        $email = strtolower(trim((string) ($input['email'] ?? '')));
+        $newPassword = htmlspecialchars(trim((string) ($input['new_password'] ?? '123456')), ENT_QUOTES, 'UTF-8');
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            api_error('invalid_email', 'Email không hợp lệ.', 422);
+        }
+        $subject = 'CineFree - Mã xác nhận khôi phục mật khẩu';
+        $body = cinefree_email_template(
+            'Khôi phục mật khẩu CineFree',
+            'Xin chào,',
+            'Bạn vừa yêu cầu đặt lại mật khẩu cho tài khoản CineFree. Vui lòng sử dụng mã xác nhận bên dưới (có hiệu lực trong 5 phút):',
+            $newPassword,
+            'Không chia sẻ mã này cho bất kỳ ai'
+        );
+        $sent = send_gmail_smtp($email, $subject, $body);
+        json_response(['data' => ['sent' => $sent, 'email' => $email]]);
+    }
+    if ($method === 'GET' && $path === '/api/v1/notifications') {
+        $file = sys_get_temp_dir() . '/cinefree_notifications.json';
+        $items = file_exists($file) ? json_decode((string) file_get_contents($file), true) : [];
+        json_response(['data' => is_array($items) ? $items : []]);
+    }
+    if ($method === 'POST' && $path === '/api/v1/notifications') {
+        $input = json_body();
+        $title = trim((string) ($input['title'] ?? 'Thông Báo CineFree'));
+        $body = trim((string) ($input['body'] ?? ''));
+        if ($body === '') {
+            api_error('invalid_body', 'Nội dung thông báo không được trống.', 422);
+        }
+        $file = sys_get_temp_dir() . '/cinefree_notifications.json';
+        $items = file_exists($file) ? json_decode((string) file_get_contents($file), true) : [];
+        if (!is_array($items)) $items = [];
+        $newItem = [
+            'id' => 'notif-' . time() . '-' . rand(100, 999),
+            'title' => $title,
+            'body' => $body,
+            'createdAt' => date('d/m/Y H:i'),
+        ];
+        array_unshift($items, $newItem);
+        $items = array_slice($items, 0, 50);
+        file_put_contents($file, json_encode($items, JSON_UNESCAPED_UNICODE));
+        json_response(['data' => $newItem], 201);
+    }
     api_error('not_found', 'API endpoint không tồn tại.', 404);
+}
+
+function cinefree_email_template(string $heading, string $greeting, string $message, string $highlightBox, string $footerNote): string
+{
+    $logoUrl = 'https://raw.githubusercontent.com/tuanquayhuok/cinefreeapp/main/assets/cinefree-logo.png';
+    return '<!DOCTYPE html><html><body style="margin:0;padding:24px;background:#070709;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;color:#ffffff;">'
+        . '<table width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;margin:0 auto;background:#111118;border-radius:18px;border:1px solid #262630;overflow:hidden;">'
+        . '<tr><td style="padding:26px 24px;text-align:center;background:linear-gradient(135deg,#1a0608,#0b0b10);border-bottom:1px solid #262630;">'
+        . '<img src="' . $logoUrl . '" alt="CineFree" style="height:44px;width:auto;display:inline-block;" />'
+        . '</td></tr>'
+        . '<tr><td style="padding:28px 24px;">'
+        . '<h2 style="margin:0 0 12px;font-size:20px;font-weight:800;color:#ffffff;">' . $heading . '</h2>'
+        . '<p style="margin:0 0 10px;font-size:14px;color:#d1d5db;line-height:1.6;">' . $greeting . '</p>'
+        . '<p style="margin:0 0 20px;font-size:14px;color:#9ca3af;line-height:1.6;">' . $message . '</p>'
+        . '<div style="background:#191922;border:1px solid #e50914;border-radius:12px;padding:16px;text-align:center;margin-bottom:20px;">'
+        . '<span style="font-size:18px;font-weight:900;letter-spacing:1.5px;color:#ffffff;">' . $highlightBox . '</span>'
+        . '</div>'
+        . '<p style="margin:0;font-size:12px;color:#6b7280;text-align:center;">' . $footerNote . '</p>'
+        . '</td></tr>'
+        . '<tr><td style="padding:14px 24px;background:#0b0b10;text-align:center;font-size:11px;color:#6b7280;border-top:1px solid #262630;">'
+        . '© ' . date('Y') . ' CineFree • Rạp Phim Trực Tuyến'
+        . '</td></tr>'
+        . '</table></body></html>';
+}
+
+function send_gmail_smtp(string $to, string $subject, string $body): bool
+{
+    $gmailUser = 'trongtuan206z@gmail.com';
+    $gmailPass = 'kcmurvayrldatfze';
+    $sock = @fsockopen('ssl://smtp.gmail.com', 465, $errno, $errstr, 10);
+    if (!$sock) {
+        return false;
+    }
+    $read = static fn() => fgets($sock, 512);
+    $send = static function (string $cmd) use ($sock, $read): string {
+        fwrite($sock, $cmd . "\r\n");
+        return (string) $read();
+    };
+    $read();
+    $send('EHLO cinefree.app');
+    while (($line = $read()) !== false && substr($line, 3, 1) === '-') {}
+    $send('AUTH LOGIN');
+    $send(base64_encode($gmailUser));
+    $authRes = $send(base64_encode($gmailPass));
+    if (strpos($authRes, '235') !== 0) {
+        fclose($sock);
+        return false;
+    }
+    $send("MAIL FROM:<{$gmailUser}>");
+    $send("RCPT TO:<{$to}>");
+    $send('DATA');
+    $encodedSubject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
+    $msg = "From: CineFree <{$gmailUser}>\r\nTo: <{$to}>\r\nSubject: {$encodedSubject}\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n{$body}\r\n.";
+    $dataRes = $send($msg);
+    $send('QUIT');
+    fclose($sock);
+    return strpos($dataRes, '250') === 0;
 }
 
 function api_register(): void
