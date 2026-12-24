@@ -16,7 +16,7 @@ function handle_api_request(string $method, string $path): void
         header('Access-Control-Allow-Origin: ' . $requestOrigin);
         header('Vary: Origin');
     }
-    header('Access-Control-Allow-Methods: GET, POST, PATCH, OPTIONS');
+    header('Access-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS');
     header('Access-Control-Allow-Headers: Authorization, Content-Type');
     header('X-Content-Type-Options: nosniff');
     if ($method === 'OPTIONS') {
@@ -112,6 +112,33 @@ function handle_api_request(string $method, string $path): void
         );
         $sent = send_gmail_smtp($email, $subject, $body);
         json_response(['data' => ['sent' => $sent, 'email' => $email]]);
+    }
+    if ($method === 'GET' && $path === '/api/v1/admin/users') {
+        $stmt = db()->query(
+            'SELECT id, display_name, email, status, created_at FROM users ORDER BY id DESC LIMIT 200'
+        );
+        $rows = $stmt->fetchAll();
+        $users = array_map(static fn (array $r): array => [
+            'id' => 'srv-' . (string) $r['id'],
+            'server_id' => (int) $r['id'],
+            'name' => (string) ($r['display_name'] ?? ''),
+            'email' => (string) ($r['email'] ?? ''),
+            'status' => (string) ($r['status'] ?? 'active'),
+            'locked' => ($r['status'] ?? 'active') !== 'active',
+            'verified' => false,
+            'vip' => false,
+            'role' => 'user',
+            'created_at' => (string) ($r['created_at'] ?? ''),
+        ], is_array($rows) ? $rows : []);
+        json_response(['data' => $users]);
+    }
+    if ($method === 'PATCH' && preg_match('#^/api/v1/admin/users/(\d+)$#', $path, $matches) === 1) {
+        $input = json_body();
+        $userId = (int) $matches[1];
+        $status = !empty($input['locked']) ? 'disabled' : 'active';
+        $stmt = db()->prepare('UPDATE users SET status = :status WHERE id = :id');
+        $stmt->execute(['status' => $status, 'id' => $userId]);
+        json_response(['data' => ['id' => $userId, 'status' => $status, 'locked' => $status !== 'active']]);
     }
     if ($method === 'GET' && $path === '/api/v1/notifications') {
         $file = sys_get_temp_dir() . '/cinefree_notifications.json';
@@ -213,8 +240,8 @@ function api_register(): void
     if (filter_var($email, FILTER_VALIDATE_EMAIL) === false || strlen($email) > 254) {
         api_error('invalid_email', 'Email không hợp lệ.', 422);
     }
-    if (strlen($password) < 8 || strlen($password) > 200) {
-        api_error('invalid_password', 'Mật khẩu cần có ít nhất 8 ký tự.', 422);
+    if (strlen($password) < 6 || strlen($password) > 200) {
+        api_error('invalid_password', 'Mật khẩu cần có ít nhất 6 ký tự.', 422);
     }
 
     $pdo = db();
