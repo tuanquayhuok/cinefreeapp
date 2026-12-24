@@ -106,20 +106,33 @@ const MAX_PROFILE_AVATAR_BYTES = 1024 * 1024;
 const PAID_PROFILE_TIERS = new Set(['VIP Kim Cương 4K', 'VIP Standard 1080p']);
 
 const fetchBackendMovieCatalog = async (): Promise<Array<Record<string, any>>> => {
+  const fetchPage = async (pageNum: number) => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
+    try {
+      const response = await fetch(`${CINEFREE_API_BASE_URL}/movies?page=${pageNum}&limit=100`, {
+        headers: { Accept: 'application/json' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!response.ok) throw new Error(`Backend catalog returned HTTP ${response.status}.`);
+      return await response.json();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  const firstPayload = await fetchPage(1);
+  if (!Array.isArray(firstPayload?.data) || !Number.isInteger(firstPayload?.meta?.pages)) {
+    throw new Error('Backend catalog response has an invalid shape.');
+  }
+  const totalPages = Math.max(1, firstPayload.meta.pages);
+  const restPayloads = totalPages > 1
+    ? await Promise.all(Array.from({ length: totalPages - 1 }, (_, idx) => fetchPage(idx + 2).catch(() => null)))
+    : [];
+
   const movies: Array<Record<string, any>> = [];
-  let pages = 1;
-  for (let page = 1; page <= pages; page += 1) {
-    const response = await fetch(`${CINEFREE_API_BASE_URL}/movies?page=${page}&limit=100`, {
-      headers: { Accept: 'application/json' },
-    });
-    if (!response.ok) {
-      throw new Error(`Backend catalog returned HTTP ${response.status}.`);
-    }
-    const payload = await response.json();
-    if (!Array.isArray(payload?.data) || !Number.isInteger(payload?.meta?.pages)) {
-      throw new Error('Backend catalog response has an invalid shape.');
-    }
-    pages = Math.max(1, payload.meta.pages);
+  for (const payload of [firstPayload, ...restPayloads]) {
+    if (!Array.isArray(payload?.data)) continue;
     for (const movie of payload.data) {
       if (!movie || typeof movie.slug !== 'string' || typeof movie.title !== 'string') continue;
       const metadata = movie.metadata && typeof movie.metadata === 'object' ? movie.metadata : {};
@@ -1798,7 +1811,7 @@ const [episodeAudioFilter, setEpisodeAudioFilter] = useState<'all' | 'vietsub' |
     };
     const timer = setInterval(() => {
       void syncLatestMovies();
-    }, 20000);
+    }, 60000);
     return () => clearInterval(timer);
   }, []);
 
